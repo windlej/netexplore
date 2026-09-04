@@ -1,0 +1,83 @@
+# netexplore inventory example.
+#
+# Secrets are NEVER stored here. Credential profiles reference environment
+# variables (or a keyring entry) that hold the real password/secret.
+#
+#   credentials:
+#     - name: <profile name>
+#       username: <login user>
+#       password_env: <ENV_VAR holding the password>   # or keyring_user
+#       secret_env:  <ENV_VAR holding the enable secret>  # optional
+#
+#   devices:
+#     - name: <unique hostname (snapshot filename)>
+#       host: <ip/hostname>
+#       platform: <netexplore platform key>
+#       creds: <profile name>
+#       site: <optional>
+#       role: <optional>         # e.g. core / dist / access / firewall
+#       tags: [<optional>]
+
+credentials:
+  - name: core-account
+    username: netadmin
+    password_env: NETADMIN_PW
+    secret_env: NETADMIN_SECRET
+
+  - name: read-only-account
+    username: netview
+    password_env: NETVIEW_PW
+    # use_keys: true            # optional SSH-key login instead of a password
+
+devices:
+  - name: core-sw01
+    host: 10.0.0.1
+    platform: cisco_nxos
+    creds: core-account
+    site: dc1
+    role: core
+
+  - name: core-rtr01
+    host: 10.0.0.2
+    platform: cisco_ios
+    creds: core-account
+    site: dc1
+    role: core
+    tags: [edge, bgp]
+
+  - name: edge-fw01
+    host: 10.0.1.1
+    platform: fortinet
+    creds: read-only-account
+    site: dc1
+    role: firewall
+    port: 2222
+
+  - name: dist-sw01
+    host: 10.0.2.5
+    platform: aruba_aoscx
+    creds: core-account
+    site: dc1
+    role: dist
+
+  - name: dist-sw02
+    host: 10.0.2.6
+    platform: extreme_exos
+    creds: core-account
+    site: dc1
+    role: dist
+
+  - name: core-jr01
+    host: 10.0.3.1
+    platform: juniper
+    creds: core-account
+    site: dc2
+    role: core
+
+sites:
+  dc1:
+    name: dc1
+    description: Primary data center
+  dc2:
+    name: dc2
+    description: Secondary data center

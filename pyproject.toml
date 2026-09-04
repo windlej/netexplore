@@ -74,3 +74,8 @@ testpaths = ["tests"]
 [tool.coverage.run]
 branch = true
 source = ["netexplore"]
+
+[dependency-groups]
+dev = [
+    "types-pyyaml>=6.0.12.20260815",
+]
