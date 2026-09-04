@@ -19,6 +19,10 @@ from rich.console import Console
 from netexplore import __version__
 from netexplore.cli.views import (
     device_diff_lines,
+    device_status_rows,
+    device_status_summary_lines,
+    device_status_table,
+    device_status_text,
     device_table,
     devices_text,
     diff_stat_counts,
@@ -42,6 +46,7 @@ from netexplore.snapshot import (
     GroupRun,
     GroupSnapshotter,
     SnapshotEngine,
+    build_device_report,
     list_runs,
 )
 from netexplore.snapshot.git_store import GitStore, GitStoreError
@@ -205,6 +210,53 @@ def snapshot_group_list(
             typer.echo(line)
     else:
         typer.echo(group_runs_text(rows, format_))
+
+
+@snapshot_group_app.command("status")
+def snapshot_group_status(
+    group: str | None = typer.Option(
+        None, "--group", "-g", help="Show status for a single group's devices only."
+    ),
+    format_: str = typer.Option("table", "--format", help=GROUP_RUN_FORMAT_HELP),
+    home: str | None = typer.Option(
+        None, "--home", help="Workspace directory (default: $NETEXPLORE_HOME or ~/.netexplore)."
+    ),
+) -> None:
+    """Show a consolidated per-device status report from the ``runs/`` layer.
+
+    Every device named by a group branch appears (``-g`` restricts to one
+    group); its latest outcome, commit, and error come from the recorded run
+    metadata. Devices never seen in a run report as ``pending`` -- use this as
+    a read-only pre-flight check without re-snapshotting anything.
+    """
+    if format_ not in GROUP_RUN_FORMATS:
+        typer.echo(f"invalid --format {format_!r} (choose {', '.join(GROUP_RUN_FORMATS)})", err=True)
+        raise typer.Exit(code=2)
+    workspace = get_workspace(home)
+    snapshotter = GroupSnapshotter(workspace)
+    branches = snapshotter.group_branches()
+    if not branches:
+        typer.echo(
+            "no group branches found (create a branch like "
+            f"{GROUP_BRANCH_PREFIX}<group>)",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    if group is not None and group not in branches:
+        typer.echo(
+            f"no group branch found for {group!r} "
+            f"(expected {GROUP_BRANCH_PREFIX}{group})",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    statuses = build_device_report(workspace, group=group)
+    rows = device_status_rows(statuses)
+    if format_ == "table":
+        Console().print(device_status_table(rows))
+        for line in device_status_summary_lines(statuses):
+            typer.echo(line)
+    else:
+        typer.echo(device_status_text(rows, format_))
 
 
 def _render_group_run(run: GroupRun, runs_dir: Path) -> None:

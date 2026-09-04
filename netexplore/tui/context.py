@@ -14,7 +14,7 @@ from netexplore.config.settings import Workspace
 from netexplore.discovery import DiscoveryEngine
 from netexplore.render.graph import Topology
 from netexplore.snapshot.git_store import GitStore
-from netexplore.snapshot.groups import GroupRun, list_runs
+from netexplore.snapshot.groups import DeviceStatus, GroupRun, build_device_report, list_runs
 from netexplore.store import catalog
 
 
@@ -70,6 +70,10 @@ class WorkspaceContext:
     def group_runs(self) -> list[GroupRun]:
         """Group-run metadata read from the workspace ``runs/`` directory."""
         return list_runs(self.workspace.runs_dir)
+
+    def device_status(self) -> list[DeviceStatus]:
+        """Consolidated per-device status over the group branches + runs."""
+        return build_device_report(self.workspace)
 
     def topology(self) -> Topology:
         return DiscoveryEngine(self.workspace).topology()

@@ -17,22 +17,25 @@ The group branch only *defines* membership; the engine commits snapshots to the
 current branch and never mutates the group branch.
 
 ``read_run`` / ``list_runs`` are the single read path for that ``runs/`` JSON
-layer: the CLI ``snapshot-group list`` view and the TUI "Group Runs" screen both
-consume these helpers instead of parsing the metadata themselves.
+layer: the CLI ``snapshot-group list`` and ``snapshot-group status`` views and
+the TUI "Group Runs" screen all consume these helpers instead of parsing the
+metadata themselves. M11 layers :func:`report_devices` on top for a consolidated
+per-device health report (the "pre-flight" view): every device named by any
+group branch gets a row with its latest outcome/commit/error, or ``pending``.
 """
 
 from __future__ import annotations
 
 import difflib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from netexplore.config.settings import Workspace
-from netexplore.inventory.loader import load_inventory
+from netexplore.inventory.loader import InventoryError, load_inventory
 from netexplore.snapshot import SnapshotEngine, SnapshotRecord
 from netexplore.snapshot.git_store import GitStore, GitStoreError
 
@@ -76,6 +79,107 @@ def list_runs(runs_dir: Path, group: str | None = None) -> list[GroupRun]:
     ]
     runs.sort(key=lambda run: run.name, reverse=True)
     return runs
+
+
+@dataclass
+class DeviceStatus:
+    """One device's consolidated state across its group branch(es) and runs.
+
+    ``outcome`` is the latest recorded snapshot outcome (``ok`` / ``failed``)
+    or ``pending`` when the device has never appeared in a run record. ``live``
+    marks inventory membership, and ``last_run`` names the run the latest
+    outcome came from (None while pending).
+    """
+
+    device: str
+    groups: tuple[str, ...]
+    live: bool
+    last_run: str | None
+    outcome: str
+    git_commit: str | None
+    error: str | None
+
+
+def report_devices(
+    runs: Sequence[GroupRun],
+    *,
+    group_devices: Mapping[str, Sequence[str]],
+    live_devices: set[str],
+) -> list[DeviceStatus]:
+    """Resolve a consolidated per-device status from the ``runs/`` layer.
+
+    Every device named by *any* group branch yields exactly one row (a device
+    shared by several groups lists them all). The latest outcome/commit/error
+    come from the most recent run record -- ``list_runs`` already returns runs
+    newest-first and run names sort lexically == chronologically, so a later
+    entry in the sequence wins. Devices with no record at all are ``pending``.
+    Deterministic ordering: device name, then group.
+    """
+    latest: dict[str, tuple[str, str, str | None, str | None]] = {}
+    for run in runs:
+        for record in run.records:
+            previous = latest.get(record.device)
+            if previous is not None and previous[0] >= run.name:
+                continue
+            latest[record.device] = (run.name, record.outcome, record.git_commit, record.error)
+
+    device_groups: dict[str, set[str]] = {}
+    for group, devices in group_devices.items():
+        for device in devices:
+            device_groups.setdefault(device, set()).add(group)
+
+    statuses: list[DeviceStatus] = []
+    for device in sorted(device_groups):
+        groups = tuple(sorted(device_groups[device]))
+        hit = latest.get(device)
+        if hit is None:
+            statuses.append(
+                DeviceStatus(
+                    device=device,
+                    groups=groups,
+                    live=device in live_devices,
+                    last_run=None,
+                    outcome="pending",
+                    git_commit=None,
+                    error=None,
+                )
+            )
+            continue
+        run_name, outcome, git_commit, error = hit
+        statuses.append(
+            DeviceStatus(
+                device=device,
+                groups=groups,
+                live=device in live_devices,
+                last_run=run_name,
+                outcome=outcome,
+                git_commit=git_commit,
+                error=error,
+            )
+        )
+    return statuses
+
+
+def build_device_report(workspace: Workspace, *, group: str | None = None) -> list[DeviceStatus]:
+    """Wire branches + inventory + runs into :func:`report_devices` for a workspace.
+
+    ``group`` restricts the report to one group's branches and run records.
+    A missing/unreadable inventory degrades to "no live devices" rather than
+    failing, so the pre-flight status still renders from the group branches.
+    """
+    snapshotter = GroupSnapshotter(workspace)
+    branches = snapshotter.group_branches()
+    if group is not None:
+        branches = {name: branch for name, branch in branches.items() if name == group}
+    group_devices = {
+        name: snapshotter.group_devices(branch) for name, branch in branches.items()
+    }
+    try:
+        live_devices = {device.name for device in load_inventory(workspace.inventory_path).devices}
+    except InventoryError:
+        live_devices = set()
+    runs = list_runs(workspace.runs_dir, group=group)
+    return report_devices(runs, group_devices=group_devices, live_devices=live_devices)
 
 
 def _now_iso() -> str:

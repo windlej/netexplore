@@ -2,8 +2,9 @@
 
 Pure-ish helpers that build colored rich output from git/sqlite data so the
 Typer commands in :mod:`netexplore.cli.main` stay thin and testable. The group
-run views (``group_runs_table`` / ``group_runs_text``) read the same ``runs/``
-JSON metadata that ``netexplore.snapshot.groups.list_runs`` exposes, keeping
+run views (``group_runs_table`` / ``group_runs_text``) and the per-device
+status views (``device_status_table`` / ``device_status_text``) read the same
+``runs/`` JSON metadata that ``netexplore.snapshot.groups`` exposes, keeping
 the CLI and TUI on one read path.
 """
 
@@ -20,7 +21,7 @@ from rich.table import Table
 from rich.text import Text
 
 from netexplore.snapshot import SnapshotRecord
-from netexplore.snapshot.groups import GroupRun
+from netexplore.snapshot.groups import DeviceStatus, GroupRun
 
 _WORD_RE = re.compile(r"[\w\-./:]+")
 _STATUS_STYLES = {
@@ -522,5 +523,102 @@ def group_run_summary_lines(runs: Sequence[GroupRun]) -> list[str]:
         f"TOTAL: {total_run_groups} group(s), {total_runs} run(s), "
         f"{len(total_live)}/{len(total_devices)} device(s) live, "
         f"{total_recorded} snapshot(s) catalogued"
+    )
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# Device status (M11): consolidated per-device view over the runs/ layer
+# ---------------------------------------------------------------------------
+
+_PENDING_NOTE = "not seen in any run"
+
+
+def device_status_rows(statuses: Sequence[DeviceStatus]) -> list[dict[str, Any]]:
+    """Flatten device status rows for the table and csv renderers."""
+    return [
+        {
+            "device": status.device,
+            "groups": ", ".join(status.groups),
+            "live": "yes" if status.live else "no",
+            "last_run": status.last_run or "",
+            "outcome": status.outcome,
+            "git_commit": status.git_commit or "",
+            "error": _PENDING_NOTE if status.outcome == "pending" else (status.error or ""),
+        }
+        for status in statuses
+    ]
+
+
+def device_status_table(rows: Sequence[dict[str, Any]]) -> Table:
+    """Build a rich per-device status table, one row per group-branch device."""
+    table = Table(title="Device Status")
+    table.add_column("Device", style="cyan")
+    table.add_column("Groups")
+    table.add_column("Live")
+    table.add_column("Last Run")
+    table.add_column("Outcome")
+    table.add_column("Commit")
+    table.add_column("Error")
+    for row in rows:
+        outcome = str(row["outcome"])
+        style = (
+            "green"
+            if outcome == "ok"
+            else ("red" if outcome == "failed" else ("bold yellow" if outcome == "pending" else None))
+        )
+        table.add_row(
+            row["device"],
+            row["groups"],
+            row["live"],
+            row["last_run"],
+            outcome,
+            (str(row["git_commit"]) or "")[:8],
+            row["error"],
+            style=style,
+        )
+    return table
+
+
+def device_status_text(rows: Sequence[dict[str, Any]], fmt: str) -> str:
+    """Render ``snapshot-group status`` rows in csv, mirroring the other views."""
+    if fmt != "csv":
+        raise ValueError(f"unsupported device-status format: {fmt!r}")
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["device", "groups", "live", "last_run", "outcome", "git_commit", "error"])
+    for row in rows:
+        writer.writerow(
+            [
+                row["device"],
+                row["groups"],
+                row["live"],
+                row["last_run"],
+                row["outcome"],
+                row["git_commit"],
+                row["error"],
+            ]
+        )
+    return buf.getvalue().rstrip("\n")
+
+
+def device_status_summary_lines(statuses: Sequence[DeviceStatus]) -> list[str]:
+    """Pending/live/total lines over a device status report."""
+    pending = [status.device for status in statuses if status.outcome == "pending"]
+    lines: list[str] = []
+    if pending:
+        lines.append(f"PENDING: {len(pending)} device(s): {', '.join(pending)}")
+    seen = [status for status in statuses if status.outcome != "pending"]
+    if seen:
+        youngest = max(seen, key=lambda status: status.last_run or "")
+        lines.append(f"LAST SEEN: newest run across devices is {youngest.last_run}")
+    else:
+        lines.append("LAST SEEN: no device has a recorded run yet")
+    live_count = sum(1 for status in statuses if status.live)
+    ok_count = sum(1 for status in statuses if status.outcome == "ok")
+    failed_count = sum(1 for status in statuses if status.outcome == "failed")
+    lines.append(
+        f"TOTAL: {len(statuses)} device(s), {live_count} live, "
+        f"{ok_count} ok, {failed_count} failed, {len(pending)} pending"
     )
     return lines

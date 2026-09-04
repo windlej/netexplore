@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from typing import Any, cast
 
 from rich.table import Table
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
@@ -20,6 +21,9 @@ from textual.widgets import Footer, OptionList, Static
 from textual.widgets.option_list import Option
 
 from netexplore.cli.views import (
+    device_status_rows,
+    device_status_summary_lines,
+    device_status_table,
     device_table,
     group_run_rows,
     group_run_summary_lines,
@@ -285,23 +289,39 @@ class SnapshotsScreen(BaseScreen):
 
 
 class GroupRunsScreen(BaseScreen):
-    """Per-run group snapshot metadata from the ``runs/`` directory."""
+    """Per-run group snapshot metadata + consolidated device status."""
 
     screen_id = "group-runs"
     TITLE = "Group Runs"
 
     def body(self) -> ComposeResult:
         runs = self.context.group_runs()
+        status = self.context.device_status()
         with VerticalScroll(id="scroll"), Vertical(id="content"):
-            if not runs:
+            if not runs and not status:
                 yield EmptyHint()
                 return
-            yield Static(group_runs_table(group_run_rows(runs)), id="group-runs-table")
-            yield Static(
-                "\n".join(group_run_summary_lines(runs)),
-                id="group-runs-summary",
-                markup=False,
-            )
+            if runs:
+                yield Static(group_runs_table(group_run_rows(runs)), id="group-runs-table")
+                yield Static(
+                    "\n".join(group_run_summary_lines(runs)),
+                    id="group-runs-summary",
+                    markup=False,
+                )
+            if status:
+                yield Static(
+                    Text("Device status", style="bold"),
+                    id="device-status-heading",
+                )
+                yield Static(
+                    device_status_table(device_status_rows(status)),
+                    id="device-status-table",
+                )
+                yield Static(
+                    "\n".join(device_status_summary_lines(status)),
+                    id="device-status-summary",
+                    markup=False,
+                )
 
 
 class ConfigsScreen(BaseScreen):

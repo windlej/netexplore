@@ -1,4 +1,5 @@
-"""Tests for the M10 ``snapshot-group list`` view and its TUI "Group Runs".
+"""Tests for the M10 ``snapshot-group list`` view, the M11 per-device status
+report, and their shared TUI "Group Runs" screen.
 
 Like ``test_snapshot_group.py`` this sticks to stdlib tooling: no live device is
 ever connected to (netmiko is monkeypatched with a fake connection), the CLI is
@@ -12,8 +13,10 @@ The fixture builds two group branches in the snapshot store:
   * ``netexplore/group-dc2`` - one live device (``edge-fw01``, fortinet).
 
 ``snapshot-group --all`` then produces one ``runs/`` metadata record per group,
-and the ``list`` command / "Group Runs" TUI screen both render that same JSON
-layer through ``netexplore.snapshot.groups.list_runs``.
+and the ``list`` / ``status`` commands plus the "Group Runs" TUI screen all
+render that same JSON layer through ``netexplore.snapshot.groups.list_runs``
+and ``report_devices``. ``leaf-sw01`` (present on the group branch but missing
+from the live inventory and never snapshotted) is the ``pending`` case.
 """
 
 from __future__ import annotations
@@ -282,5 +285,135 @@ def test_group_runs_surface_in_tui(tmp_path: Path, monkeypatch) -> None:
             assert "edge-fw01" in shot
             assert "ok" in shot
             assert "TOTAL" in shot  # summary line rendered
+
+    asyncio.run(run())
+
+
+def test_snapshot_group_status_table(tmp_path: Path, monkeypatch) -> None:
+    workspace = _make_workspace(tmp_path)
+    _snapshot_all(workspace, monkeypatch)
+    date = _date()
+
+    result = runner.invoke(
+        app,
+        ["snapshot-group", "status", "--home", str(workspace.home)],
+        env={"COLUMNS": "240"},
+    )
+    assert result.exit_code == 0, result.output
+    assert "Device Status" in result.output
+    assert "core-rtr01" in result.output and "edge-fw01" in result.output
+    assert "leaf-sw01" in result.output  # group member absent from live inventory
+    assert "pending" in result.output
+    assert f"dc1-{date}-00" in result.output
+    assert "PENDING: 1 device(s): leaf-sw01" in result.output
+    assert "LAST SEEN: newest run across devices is " in result.output
+    assert "TOTAL: 3 device(s), 2 live, 2 ok, 0 failed, 1 pending" in result.output
+
+
+def test_snapshot_group_status_csv(tmp_path: Path, monkeypatch) -> None:
+    workspace = _make_workspace(tmp_path)
+    _snapshot_all(workspace, monkeypatch)
+    date = _date()
+
+    result = runner.invoke(
+        app,
+        ["snapshot-group", "status", "--format", "csv", "--home", str(workspace.home)],
+    )
+    assert result.exit_code == 0, result.output
+    rows = list(csv.DictReader(result.output.splitlines()))
+    assert [line for line in result.output.splitlines() if line][0] == (
+        "device,groups,live,last_run,outcome,git_commit,error"
+    )
+    by_device = {row["device"]: row for row in rows}
+    assert set(by_device) == {"core-rtr01", "edge-fw01", "leaf-sw01"}
+    assert by_device["core-rtr01"]["groups"] == "dc1"
+    assert by_device["core-rtr01"]["live"] == "yes"
+    assert by_device["core-rtr01"]["last_run"] == f"dc1-{date}-00"
+    assert by_device["core-rtr01"]["outcome"] == "ok"
+    assert by_device["edge-fw01"]["last_run"] == f"dc2-{date}-00"
+    assert by_device["edge-fw01"]["groups"] == "dc2"
+    assert by_device["leaf-sw01"]["live"] == "no"
+    assert by_device["leaf-sw01"]["last_run"] == ""
+    assert by_device["leaf-sw01"]["outcome"] == "pending"
+    assert by_device["leaf-sw01"]["error"] == "not seen in any run"
+
+
+def test_snapshot_group_status_preflight_pending_without_runs(tmp_path: Path, monkeypatch) -> None:
+    workspace = _make_workspace(tmp_path)  # branches exist but nothing snapshotted yet
+
+    result = runner.invoke(
+        app,
+        ["snapshot-group", "status", "--home", str(workspace.home)],
+        env={"COLUMNS": "240"},
+    )
+    assert result.exit_code == 0, result.output
+    assert "core-rtr01" in result.output and "leaf-sw01" in result.output
+    assert "pending" in result.output
+    assert "no device has a recorded run yet" in result.output
+    assert "TOTAL: 3 device(s), 2 live, 0 ok, 0 failed, 3 pending" in result.output
+
+
+def test_snapshot_group_status_filters_by_group(tmp_path: Path, monkeypatch) -> None:
+    workspace = _make_workspace(tmp_path)
+    _snapshot_all(workspace, monkeypatch)
+
+    result = runner.invoke(
+        app,
+        ["snapshot-group", "status", "--group", "dc2", "--home", str(workspace.home)],
+        env={"COLUMNS": "240"},
+    )
+    assert result.exit_code == 0, result.output
+    assert "edge-fw01" in result.output
+    assert "leaf-sw01" not in result.output and "core-rtr01" not in result.output
+    assert "TOTAL: 1 device(s), 1 live, 1 ok, 0 failed, 0 pending" in result.output
+
+
+def test_snapshot_group_status_unknown_group_fails(tmp_path: Path, monkeypatch) -> None:
+    workspace = _make_workspace(tmp_path)
+    result = runner.invoke(
+        app, ["snapshot-group", "status", "--group", "nope", "--home", str(workspace.home)]
+    )
+    assert result.exit_code == 1
+    assert "no group branch found for 'nope'" in result.output
+
+
+def test_snapshot_group_status_no_branches_fails(tmp_path: Path, monkeypatch) -> None:
+    bare = Workspace(home=tmp_path / "bare")  # fresh store, no group branches
+    bare.ensure_dirs()
+    result = runner.invoke(
+        app, ["snapshot-group", "status", "--home", str(bare.home)]
+    )
+    assert result.exit_code == 1
+    assert "no group branches found" in result.output
+
+
+def test_snapshot_group_status_invalid_format_fails(tmp_path: Path, monkeypatch) -> None:
+    workspace = _make_workspace(tmp_path)
+    _snapshot_all(workspace, monkeypatch)
+    result = runner.invoke(
+        app,
+        ["snapshot-group", "status", "--format", "json", "--home", str(workspace.home)],
+    )
+    assert result.exit_code == 2
+    assert "invalid --format" in result.output
+
+
+def test_device_status_surfaces_in_tui(tmp_path: Path, monkeypatch) -> None:
+    workspace = _make_workspace(tmp_path)
+    _snapshot_all(workspace, monkeypatch)
+    app_under_test = NetExploreApp(workspace=workspace)
+    date = _date()
+
+    async def run() -> None:
+        async with app_under_test.run_test(size=(170, 44)) as pilot:
+            await app_under_test.switch_screen("group-runs")
+            await pilot.pause()
+            shot = app_under_test.export_screenshot(simplify=True)
+            assert "Device" in shot  # status subsection heading
+            assert "core-rtr01" in shot
+            assert "edge-fw01" in shot
+            assert "leaf-sw01" in shot  # pending device surfaced from the group branch
+            assert "pending" in shot
+            assert date in shot  # latest run ids come through the status table too
 
     asyncio.run(run())

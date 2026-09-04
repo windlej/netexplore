@@ -48,6 +48,9 @@ __all__ = [
     "group_from_branch",
     "list_runs",
     "read_run",
+    "DeviceStatus",
+    "report_devices",
+    "build_device_report",
 ]
 
 
@@ -260,9 +263,12 @@ class SnapshotEngine:
 # defined, so the group module can reuse the engine without a circular import.
 from netexplore.snapshot.groups import (  # noqa: E402
     GROUP_BRANCH_PREFIX,
+    DeviceStatus,
     GroupRun,
     GroupSnapshotter,
+    build_device_report,
     group_from_branch,
     list_runs,
     read_run,
+    report_devices,
 )
