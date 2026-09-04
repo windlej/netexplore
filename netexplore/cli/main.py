@@ -18,10 +18,13 @@ from rich.console import Console
 from netexplore import __version__
 from netexplore.cli.views import (
     device_diff_lines,
+    device_table,
+    devices_text,
     diff_stat_counts,
     diff_stat_table,
     history_table,
     history_text,
+    stats_table,
     unified_diff_lines,
     vlan_table,
     word_diff_lines,
@@ -43,6 +46,8 @@ app = typer.Typer(
 HISTORY_FORMATS = ("table", "oneline", "csv")
 HISTORY_FORMAT_HELP = "Output format: table, oneline, or csv."
 TOPOLOGY_FORMATS = ("ascii", "list")
+DEVICE_FORMATS = ("table", "csv")
+DEVICE_FORMAT_HELP = "Output format: table or csv."
 
 
 @app.callback()
@@ -273,8 +278,14 @@ def history(
     ),
     limit: int = typer.Option(20, "--limit", "-n", help="Max commits to show."),
     format_: str = typer.Option("table", "--format", help=HISTORY_FORMAT_HELP),
+    stats: bool = typer.Option(
+        False, "--stats", help="Show snapshot-outcome stats instead of the commit list."
+    ),
 ) -> None:
     """List snapshot commits for the configs/ store (optionally one device)."""
+    if stats:
+        _history_stats_command(home)
+        return
     if format_ not in HISTORY_FORMATS:
         typer.echo(f"invalid --format {format_!r} (choose {', '.join(HISTORY_FORMATS)})", err=True)
         raise typer.Exit(code=2)
@@ -289,6 +300,26 @@ def history(
         console.print(history_table(rows))
     else:
         typer.echo(history_text(rows, format_))
+
+
+def _history_stats_command(home: str | None) -> None:
+    """Render per-device snapshot-outcome stats from the SQLite catalog.
+
+    M7 decision: stats ride on ``history --stats`` (mirroring ``diff --stat``)
+    rather than a separate command so all snapshot-history views live under
+    one command. It is read-only and queries only the catalog ``snapshot_index``.
+    """
+    workspace = get_workspace(home)
+    conn = catalog.open_db(workspace.db_path)
+    try:
+        stats = catalog.snapshot_index_stats(conn)
+    finally:
+        conn.close()
+    if stats["total"] == 0:
+        typer.echo("no snapshot stats (run a snapshot first)", err=True)
+        raise typer.Exit(code=1)
+    console = Console()
+    console.print(stats_table(stats))
 
 
 @app.command()
@@ -310,6 +341,37 @@ def vlans(
         raise typer.Exit(code=1)
     console = Console()
     console.print(vlan_table(rows))
+
+
+@app.command()
+def devices(
+    site: str | None = typer.Option(
+        None, "--site", help="Show only devices catalogued at a site."
+    ),
+    format_: str = typer.Option("table", "--format", help=DEVICE_FORMAT_HELP),
+    home: str | None = typer.Option(
+        None, "--home", help="Workspace directory (default: $NETEXPLORE_HOME or ~/.netexplore)."
+    ),
+) -> None:
+    """List device metadata from the SQLite catalog."""
+    if format_ not in DEVICE_FORMATS:
+        typer.echo(f"invalid --format {format_!r} (choose {', '.join(DEVICE_FORMATS)})", err=True)
+        raise typer.Exit(code=2)
+    workspace = get_workspace(home)
+    conn = catalog.open_db(workspace.db_path)
+    try:
+        rows = catalog.device_rows(conn, site=site)
+    finally:
+        conn.close()
+    if not rows:
+        target = f" at site {site!r}" if site else ""
+        typer.echo(f"no devices catalogued{target} (run a snapshot first)", err=True)
+        raise typer.Exit(code=1)
+    console = Console()
+    if format_ == "table":
+        console.print(device_table(rows))
+    else:
+        typer.echo(devices_text(rows, format_))
 
 
 @app.command()

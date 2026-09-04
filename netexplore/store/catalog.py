@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS topology_edges (
 );
 CREATE INDEX IF NOT EXISTS idx_vlans_device ON vlans (device);
 CREATE INDEX IF NOT EXISTS idx_snapshot_index_device_ts ON snapshot_index (device, ts);
+CREATE INDEX IF NOT EXISTS idx_devices_site ON devices (site);
 """
 
 
@@ -219,12 +220,21 @@ def record_index(
 # ---------------------------------------------------------------------------
 
 
-def device_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    """Return all catalogued devices, most recently seen first."""
-    rows = conn.execute(
-        "SELECT name, vendor, model, os_version, hostname, site, role, tags, "
-        "last_seen, git_commit FROM devices ORDER BY name"
-    ).fetchall()
+def device_rows(
+    conn: sqlite3.Connection, site: str | None = None
+) -> list[dict[str, Any]]:
+    """Return catalogued devices (optionally filtered to a site), by name."""
+    if site is None:
+        rows = conn.execute(
+            "SELECT name, vendor, model, os_version, hostname, site, role, tags, "
+            "last_seen, git_commit FROM devices ORDER BY name"
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT name, vendor, model, os_version, hostname, site, role, tags, "
+            "last_seen, git_commit FROM devices WHERE site = ? ORDER BY name",
+            (site,),
+        ).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -259,6 +269,34 @@ def snapshot_index_rows(
             (device,),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def snapshot_index_stats(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Return snapshot-outcome counts from the catalog index.
+
+    The result has three keys: ``total`` (all recorded snapshots),
+    ``by_outcome`` (count per outcome), and ``by_device`` (per-device
+    ``ok``/``failed``/``total`` breakdown, ordered by device name).
+    """
+    outcome_rows = conn.execute(
+        "SELECT outcome, COUNT(*) AS count FROM snapshot_index "
+        "GROUP BY outcome ORDER BY outcome"
+    ).fetchall()
+    by_outcome = {r["outcome"]: r["count"] for r in outcome_rows}
+    device_rows_: Sequence[sqlite3.Row] = conn.execute(
+        "SELECT device, "
+        "SUM(CASE WHEN outcome = 'ok' THEN 1 ELSE 0 END) AS ok, "
+        "SUM(CASE WHEN outcome = 'failed' THEN 1 ELSE 0 END) AS failed, "
+        "COUNT(*) AS total FROM snapshot_index GROUP BY device ORDER BY device"
+    ).fetchall()
+    return {
+        "total": sum(by_outcome.values()),
+        "by_outcome": by_outcome,
+        "by_device": [
+            {"device": r["device"], "ok": r["ok"], "failed": r["failed"], "total": r["total"]}
+            for r in device_rows_
+        ],
+    }
 
 
 def replace_topology(conn: sqlite3.Connection, topology: Topology) -> None:

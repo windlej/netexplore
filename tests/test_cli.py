@@ -17,7 +17,8 @@ from typer.testing import CliRunner
 
 from netexplore.cli.main import app
 from netexplore.config.settings import Workspace
-from netexplore.platforms.types import Vlan
+from netexplore.inventory.models import Device
+from netexplore.platforms.types import DeviceFacts, Vlan
 from netexplore.snapshot.git_store import GitStore
 from netexplore.store import catalog
 
@@ -112,6 +113,42 @@ def _make_workspace_all(tmp_path: Path) -> Workspace:
     store.write("edge-sw01", EDGE_CONFIG)
     (workspace.repo_path / "configs" / "spine-rtr.txt").unlink()
     store.commit("snapshot: second batch")
+    return workspace
+
+
+def _make_workspace_catalog(tmp_path: Path) -> Workspace:
+    """A git-backed workspace whose catalog has device rows + snapshot index."""
+    workspace = _make_workspace(tmp_path)
+    conn = catalog.open_db(workspace.db_path)
+    try:
+        for name, site, role in [
+            ("core-rtr01", "dc1", "core"),
+            ("leaf-sw01", "dc1", "access"),
+            ("edge-fw01", "dc2", "firewall"),
+        ]:
+            catalog.upsert_device(
+                conn,
+                Device(name=name, host="10.0.0.1", platform="cisco_ios", creds="main", site=site, role=role),
+                DeviceFacts(hostname=name, vendor="Cisco", model="C2960X", os_version="15.2"),
+                git_commit="abc",
+                ts="2026-01-01T00:00:00Z",
+            )
+        for snapshot_id, device, ts, outcome, error in [
+            ("s1", "core-rtr01", "2026-01-01T00:00:00Z", "ok", None),
+            ("s2", "core-rtr01", "2026-01-02T00:00:00Z", "ok", None),
+            ("s3", "edge-fw01", "2026-01-03T00:00:00Z", "failed", "boom"),
+        ]:
+            catalog.record_index(
+                conn,
+                snapshot_id=snapshot_id,
+                device=device,
+                ts=ts,
+                git_commit="abc",
+                outcome=outcome,
+                error=error,
+            )
+    finally:
+        conn.close()
     return workspace
 
 
@@ -384,3 +421,102 @@ def test_vlans_unknown_device_fails(tmp_path: Path) -> None:
     result = runner.invoke(app, ["vlans", "ghost-device", "--home", str(workspace.home)])
     assert result.exit_code == 1
     assert "no VLANs catalogued" in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# devices
+# ---------------------------------------------------------------------------
+
+
+def test_devices_table(tmp_path: Path) -> None:
+    workspace = _make_workspace_catalog(tmp_path)
+    result = runner.invoke(
+        app,
+        ["devices", "--home", str(workspace.home)],
+        env={"COLUMNS": "240"},
+    )
+    assert result.exit_code == 0
+    out = result.stdout
+    assert "Devices" in out
+    assert "core-rtr01" in out
+    assert "edge-fw01" in out
+    assert "dc1" in out
+    assert "C2960X" in out
+    assert "15.2" in out
+
+
+def test_devices_site_filter(tmp_path: Path) -> None:
+    workspace = _make_workspace_catalog(tmp_path)
+    result = runner.invoke(
+        app,
+        ["devices", "--site", "dc1", "--home", str(workspace.home)],
+        env={"COLUMNS": "240"},
+    )
+    assert result.exit_code == 0
+    out = result.stdout
+    assert "core-rtr01" in out
+    assert "leaf-sw01" in out
+    assert "edge-fw01" not in out
+
+
+def test_devices_empty_catalog_fails(tmp_path: Path) -> None:
+    workspace = _make_workspace(tmp_path)
+    result = runner.invoke(app, ["devices", "--home", str(workspace.home)])
+    assert result.exit_code == 1
+    assert "no devices catalogued" in result.stderr
+
+
+def test_devices_format_csv(tmp_path: Path) -> None:
+    workspace = _make_workspace_catalog(tmp_path)
+    result = runner.invoke(app, ["devices", "--format", "csv", "--home", str(workspace.home)])
+    assert result.exit_code == 0
+    rows = list(csv.reader(io.StringIO(result.stdout)))
+    assert rows[0] == [
+        "name",
+        "vendor",
+        "model",
+        "os_version",
+        "hostname",
+        "site",
+        "role",
+        "last_seen",
+        "git_commit",
+    ]
+    assert len(rows) == 4
+    assert {row[0] for row in rows[1:]} == {"core-rtr01", "leaf-sw01", "edge-fw01"}
+    core = next(row for row in rows[1:] if row[0] == "core-rtr01")
+    assert core[4] == "core-rtr01"  # hostname mirrors the facts
+    assert core[5] == "dc1"
+
+
+def test_devices_format_invalid(tmp_path: Path) -> None:
+    workspace = _make_workspace_catalog(tmp_path)
+    result = runner.invoke(app, ["devices", "--format", "json", "--home", str(workspace.home)])
+    assert result.exit_code == 2
+    assert "invalid --format" in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# history --stats
+# ---------------------------------------------------------------------------
+
+
+def test_history_stats_outcome_counts(tmp_path: Path) -> None:
+    workspace = _make_workspace_catalog(tmp_path)
+    result = runner.invoke(app, ["history", "--stats", "--home", str(workspace.home)])
+    assert result.exit_code == 0
+    out = result.stdout
+    assert "Snapshot Stats" in out
+    assert "core-rtr01" in out
+    assert "edge-fw01" in out
+    total_line = next(line for line in out.splitlines() if "TOTAL" in line)
+    assert "3" in total_line  # overall total: 2 ok + 1 failed
+    assert "2" in total_line
+    assert "1" in total_line
+
+
+def test_history_stats_empty_fails(tmp_path: Path) -> None:
+    workspace = _make_workspace(tmp_path)
+    result = runner.invoke(app, ["history", "--stats", "--home", str(workspace.home)])
+    assert result.exit_code == 1
+    assert "no snapshot stats" in result.stderr

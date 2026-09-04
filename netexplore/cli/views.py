@@ -292,6 +292,79 @@ def history_table(rows: Sequence[dict[str, Any]]) -> Table:
     return table
 
 
+def device_table(rows: Sequence[dict[str, Any]]) -> Table:
+    """Build a rich device-metadata table from :func:`catalog.device_rows`."""
+    table = Table(title="Devices")
+    table.add_column("Name", style="cyan")
+    table.add_column("Vendor")
+    table.add_column("Model")
+    table.add_column("OS Version")
+    table.add_column("Hostname")
+    table.add_column("Site")
+    table.add_column("Role")
+    table.add_column("Last Seen")
+    table.add_column("Git Commit", overflow="fold")
+    for row in rows:
+        table.add_row(
+            row["name"],
+            row["vendor"] or "",
+            row["model"] or "",
+            row["os_version"] or "",
+            row["hostname"] or "",
+            row["site"] or "",
+            row["role"] or "",
+            row["last_seen"] or "",
+            row["git_commit"] or "",
+        )
+    return table
+
+
+def devices_text(rows: Sequence[dict[str, Any]], fmt: str) -> str:
+    """Render ``devices`` rows in csv, mirroring ``history --format csv``."""
+    if fmt != "csv":
+        raise ValueError(f"unsupported devices format: {fmt!r}")
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        ["name", "vendor", "model", "os_version", "hostname", "site", "role", "last_seen", "git_commit"]
+    )
+    for row in rows:
+        writer.writerow(
+            [
+                row["name"],
+                row["vendor"],
+                row["model"],
+                row["os_version"],
+                row["hostname"],
+                row["site"],
+                row["role"],
+                row["last_seen"],
+                row["git_commit"],
+            ]
+        )
+    return buf.getvalue().rstrip("\n")
+
+
+def stats_table(stats: dict[str, Any]) -> Table:
+    """Build a per-device snapshot-outcome table from catalog.snapshot_index_stats."""
+    table = Table(title="Snapshot Stats")
+    table.add_column("Device", style="cyan")
+    table.add_column("OK", justify="right", style="green")
+    table.add_column("Failed", justify="right", style="red")
+    table.add_column("Total", justify="right")
+    for row in stats["by_device"]:
+        table.add_row(row["device"], str(row["ok"]), str(row["failed"]), str(row["total"]))
+    by_outcome = stats["by_outcome"]
+    table.add_row(
+        "TOTAL",
+        str(by_outcome.get("ok", 0)),
+        str(by_outcome.get("failed", 0)),
+        str(stats["total"]),
+        style="bold",
+    )
+    return table
+
+
 def vlan_table(rows: Sequence[dict[str, Any]]) -> Table:
     """Build a rich table from :func:`catalog.vlan_rows`."""
     table = Table(title="VLANs")
