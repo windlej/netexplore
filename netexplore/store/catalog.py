@@ -1,17 +1,19 @@
-"""SQLite catalog of devices, VLANs, and the snapshot index.
+"""SQLite catalog of devices, VLANs, snapshot index, and topology.
 
 The catalog is a queryable *view* over the same workspace database that
 :mod:`netexplore.snapshot.snapshots_db` writes the historical snapshot index
 into. It is populated by the snapshot engine from each run's
 :class:`CollectedState` (``driver.collect`` output) and :class:`SnapshotRecord`
 rows, giving the ``vlans`` and ``history`` CLI commands a fast query surface
-without re-parsing stored configs.
+without re-parsing stored configs. The discovery engine additionally stores
+the device graph so ``netexplore topology`` is a pure-query command.
 
-Three tables are maintained:
+Four tables are maintained:
 
-  * ``devices``        - one row per inventory device, refreshed each snapshot,
-  * ``vlans``          - the per-device VLAN catalogue (latest run replaces),
-  * ``snapshot_index`` - a mirror of the append-only snapshot history.
+  * ``devices``         - one row per inventory device, refreshed each snapshot,
+  * ``vlans``           - the per-device VLAN catalogue (latest run replaces),
+  * ``snapshot_index``  - a mirror of the append-only snapshot history,
+  * ``topology_nodes``/``topology_edges`` - the discovered device graph.
 
 SQLite is used via the standard library (``sqlite3``) so no new dependency is
 introduced, matching the ``Workspace.db_path`` design.
@@ -27,6 +29,7 @@ from typing import Any
 
 from netexplore.inventory.models import Device
 from netexplore.platforms.types import DeviceFacts, Vlan
+from netexplore.render.graph import Topology
 
 SCHEMA = """\
 CREATE TABLE IF NOT EXISTS devices (
@@ -60,6 +63,18 @@ CREATE TABLE IF NOT EXISTS snapshot_index (
     git_commit TEXT,
     outcome TEXT NOT NULL,
     error TEXT
+);
+CREATE TABLE IF NOT EXISTS topology_nodes (
+    device TEXT NOT NULL PRIMARY KEY,
+    vendor TEXT,
+    site TEXT
+);
+CREATE TABLE IF NOT EXISTS topology_edges (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,
+    source_port TEXT,
+    target TEXT NOT NULL,
+    target_port TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_vlans_device ON vlans (device);
 CREATE INDEX IF NOT EXISTS idx_snapshot_index_device_ts ON snapshot_index (device, ts);
@@ -243,4 +258,46 @@ def snapshot_index_rows(
             "FROM snapshot_index WHERE device = ? ORDER BY ts DESC",
             (device,),
         ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def replace_topology(conn: sqlite3.Connection, topology: Topology) -> None:
+    """Replace the stored device graph with ``topology`` (nodes + edges).
+
+    The whole graph is swapped on each discovery run, mirroring the
+    destructive-replace behaviour of :func:`upsert_vlans`.
+    """
+    try:
+        conn.execute("DELETE FROM topology_edges")
+        conn.execute("DELETE FROM topology_nodes")
+        for name, node in sorted(topology.nodes.items()):
+            conn.execute(
+                "INSERT INTO topology_nodes (device, vendor, site) VALUES (?, ?, ?)",
+                (name, node.vendor, node.site),
+            )
+        for edge in topology.edges:
+            conn.execute(
+                "INSERT INTO topology_edges (source, source_port, target, target_port) "
+                "VALUES (?, ?, ?, ?)",
+                (edge.source, edge.source_port, edge.target, edge.target_port),
+            )
+        conn.commit()
+    except sqlite3.Error as exc:
+        raise CatalogError(f"failed to replace topology: {exc}") from exc
+
+
+def topology_nodes_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Return the stored topology nodes, ordered by device name."""
+    rows = conn.execute(
+        "SELECT device, vendor, site FROM topology_nodes ORDER BY device"
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def topology_edges_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Return the stored topology edges."""
+    rows = conn.execute(
+        "SELECT source, source_port, target, target_port FROM topology_edges "
+        "ORDER BY id"
+    ).fetchall()
     return [dict(r) for r in rows]

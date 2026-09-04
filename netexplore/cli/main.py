@@ -8,6 +8,7 @@ cron-safe.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from typing import Any
 
@@ -26,6 +27,8 @@ from netexplore.cli.views import (
     word_diff_lines,
 )
 from netexplore.config.settings import get_workspace
+from netexplore.discovery import DiscoveryEngine
+from netexplore.render import edge_list_lines, layered_layout, render_ascii, to_excalidraw
 from netexplore.snapshot import SnapshotEngine
 from netexplore.snapshot.git_store import GitStore, GitStoreError
 from netexplore.store import catalog
@@ -39,6 +42,7 @@ app = typer.Typer(
 
 HISTORY_FORMATS = ("table", "oneline", "csv")
 HISTORY_FORMAT_HELP = "Output format: table, oneline, or csv."
+TOPOLOGY_FORMATS = ("ascii", "list")
 
 
 @app.callback()
@@ -306,6 +310,83 @@ def vlans(
         raise typer.Exit(code=1)
     console = Console()
     console.print(vlan_table(rows))
+
+
+@app.command()
+def topology(
+    device: str | None = typer.Option(
+        None, "--device", "-d", help="Show only the subgraph reachable from one device."
+    ),
+    format_: str = typer.Option(
+        "ascii", "--format", help="Output format: ascii (graph) or list (edge list)."
+    ),
+    home: str | None = typer.Option(
+        None, "--home", help="Workspace directory (default: $NETEXPLORE_HOME or ~/.netexplore)."
+    ),
+) -> None:
+    """Render the discovered device topology from the catalog."""
+    if format_ not in TOPOLOGY_FORMATS:
+        typer.echo(f"invalid --format {format_!r} (choose {', '.join(TOPOLOGY_FORMATS)})", err=True)
+        raise typer.Exit(code=2)
+
+    workspace = get_workspace(home)
+    graph = DiscoveryEngine(workspace).topology()
+    if device is not None:
+        graph = graph.subgraph(device)
+    if graph.empty():
+        if device is not None:
+            typer.echo(f"no topology found for device {device!r}", err=True)
+        else:
+            typer.echo("no topology discovered (run a snapshot first)", err=True)
+        raise typer.Exit(code=1)
+
+    if format_ == "list":
+        for line in edge_list_lines(graph):
+            typer.echo(line)
+        return
+
+    layout = layered_layout(graph, root=device)
+    typer.echo(render_ascii(graph, layout))
+
+
+export_app = typer.Typer(
+    no_args_is_help=True,
+    help="Export netexplore data in external formats.",
+)
+app.add_typer(export_app, name="export")
+
+
+@export_app.command("excalidraw")
+def export_excalidraw(
+    output_path: str = typer.Argument(..., help="Output .excalidraw-style JSON file."),
+    device: str | None = typer.Option(
+        None, "--device", "-d", help="Export only the subgraph reachable from one device."
+    ),
+    home: str | None = typer.Option(
+        None, "--home", help="Workspace directory (default: $NETEXPLORE_HOME or ~/.netexplore)."
+    ),
+) -> None:
+    """Export the topology graph as Excalidraw JSON."""
+    workspace = get_workspace(home)
+    graph = DiscoveryEngine(workspace).topology()
+    if device is not None:
+        graph = graph.subgraph(device)
+    if graph.empty():
+        if device is not None:
+            typer.echo(f"no topology found for device {device!r}", err=True)
+        else:
+            typer.echo("no topology discovered (run a snapshot first)", err=True)
+        raise typer.Exit(code=1)
+
+    layout = layered_layout(graph, root=device)
+    payload = to_excalidraw(graph, layout)
+    try:
+        with open(output_path, "w", encoding="utf-8") as handle:
+            handle.write(f"{json.dumps(payload, indent=2)}\n")
+    except OSError as exc:
+        typer.echo(f"export failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"wrote {output_path}")
 
 
 if __name__ == "__main__":

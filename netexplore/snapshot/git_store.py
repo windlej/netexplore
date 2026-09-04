@@ -16,6 +16,7 @@ Notes:
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -201,6 +202,27 @@ class GitStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(facts_json, encoding="utf-8")
         return True
+
+    def read_facts(self, device_name: str) -> dict[str, object] | None:
+        """Return a device's stored facts sidecar as a dict, or None if absent."""
+        path = self.facts_path(device_name)
+        if not path.exists():
+            return None
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    def list_facts_devices(self) -> list[str]:
+        """Return the device names that have a ``.facts.json`` sidecar on disk."""
+        self.init_if_needed()
+        if not self.configs_dir.exists():
+            return []
+        names: list[str] = []
+        for path in self.configs_dir.glob("*.facts.json"):
+            names.append(path.name[: -len(".facts.json")])
+        return sorted(names)
 
     def commit(self, message: str) -> str | None:
         """Commit pending changes and return the commit hash, or None if no
