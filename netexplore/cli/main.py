@@ -8,11 +8,23 @@ cron-safe.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from typing import Any
+
 import typer
 from rich.console import Console
 
 from netexplore import __version__
-from netexplore.cli.views import history_table, unified_diff_lines, vlan_table
+from netexplore.cli.views import (
+    device_diff_lines,
+    diff_stat_counts,
+    diff_stat_table,
+    history_table,
+    history_text,
+    unified_diff_lines,
+    vlan_table,
+    word_diff_lines,
+)
 from netexplore.config.settings import get_workspace
 from netexplore.snapshot import SnapshotEngine
 from netexplore.snapshot.git_store import GitStore, GitStoreError
@@ -24,6 +36,9 @@ app = typer.Typer(
     no_args_is_help=True,
     invoke_without_command=True,
 )
+
+HISTORY_FORMATS = ("table", "oneline", "csv")
+HISTORY_FORMAT_HELP = "Output format: table, oneline, or csv."
 
 
 @app.callback()
@@ -76,7 +91,9 @@ def snapshot(
 
 @app.command()
 def diff(
-    device: str = typer.Argument(..., help="Inventory name of a device."),
+    device: str | None = typer.Argument(
+        None, help="Inventory name of a device (or use --all)."
+    ),
     commit_a: str | None = typer.Argument(
         None, help="Older revision (default: HEAD~1)."
     ),
@@ -87,24 +104,161 @@ def diff(
         None, "--home", help="Workspace directory (default: $NETEXPLORE_HOME or ~/.netexplore)."
     ),
     context: int = typer.Option(3, "--context", "-U", help="Lines of diff context."),
+    stat: bool = typer.Option(False, "--stat", help="Show per-device line counts."),
+    word_diff: bool = typer.Option(
+        False, "--word-diff", help="Highlight intra-line token changes."
+    ),
+    all_devices: bool = typer.Option(
+        False, "--all", help="Diff every device in the store between revisions."
+    ),
 ) -> None:
-    """Show a unified diff between two snapshots of a device's config."""
+    """Show a unified diff between two snapshot revisions."""
+    if stat and word_diff:
+        typer.echo("--stat and --word-diff cannot be combined", err=True)
+        raise typer.Exit(code=2)
+
     store = GitStore(get_workspace(home).repo_path)
-    older = commit_a or "HEAD~1"
-    newer = commit_b or "HEAD"
+    if all_devices:
+        # The device slot is re-read as the older revision in --all mode, so
+        # ``--all [a] [b]`` keeps the [a] [b] positional revision arguments.
+        older = commit_a or "HEAD~1"
+        newer = commit_b or "HEAD"
+        if device is not None:
+            if commit_a is not None:
+                newer = commit_a
+            older = device
+        _diff_all_command(store, older, newer, context=context, stat=stat, word_diff=word_diff)
+    else:
+        if device is None:
+            typer.echo("provide a device name or --all", err=True)
+            raise typer.Exit(code=2)
+        older = commit_a or "HEAD~1"
+        newer = commit_b or "HEAD"
+        _diff_one_command(store, device, older, newer, context=context, stat=stat, word_diff=word_diff)
+
+
+def _rev_label(rev: str, info: dict[str, str] | None) -> str:
+    """Return ``<rev> (subject)`` when the revision resolves, else just ``rev``."""
+    if info is None:
+        return rev
+    return f"{rev} ({info['subject']})"
+
+
+def _diff_one_command(
+    store: GitStore,
+    device: str,
+    older: str,
+    newer: str,
+    *,
+    context: int,
+    stat: bool,
+    word_diff: bool,
+) -> None:
+    """Render ``diff <device>`` (optionally ``--stat`` / ``--word-diff``)."""
     a_text = store.show(device, older)
     b_text = store.show(device, newer)
     if not a_text and not b_text:
         typer.echo(f"no snapshots found for {device!r}", err=True)
         raise typer.Exit(code=1)
 
-    console = Console()
-    lines = unified_diff_lines(older, a_text, newer, b_text, context=context)
+    if stat:
+        added, removed = diff_stat_counts(a_text, b_text)
+        if added == 0 and removed == 0:
+            typer.echo(f"{device!r}: no differences between {older} and {newer}")
+        else:
+            typer.echo(f"{device!r}: {added} insertions(+), {removed} deletions(-)")
+        return
+
+    a_label = _rev_label(older, store.node_info(older))
+    b_label = _rev_label(newer, store.node_info(newer))
+    if word_diff:
+        lines = word_diff_lines(a_label, a_text, b_label, b_text, context=context)
+    else:
+        lines = unified_diff_lines(a_label, a_text, b_label, b_text, context=context)
     if not lines:
         typer.echo(f"{device!r}: no differences between {older} and {newer}")
         return
+    console = Console()
     for line in lines:
         console.print(line)
+
+
+def _diff_all_command(
+    store: GitStore,
+    older: str,
+    newer: str,
+    *,
+    context: int,
+    stat: bool,
+    word_diff: bool,
+) -> None:
+    """Render ``diff --all``: per-device status + diffs across the store."""
+    a_names = store.config_files(older)
+    b_names = store.config_files(newer)
+    changes = store.changed_configs(older, newer)
+    names = sorted(a_names | b_names)
+    if not names:
+        typer.echo("no configs found in the snapshot repo")
+        return
+
+    if stat:
+        console = Console()
+        console.print(diff_stat_table(_stat_rows(store, names, a_names, b_names, changes, older, newer)))
+        return
+
+    a_label = _rev_label(older, store.node_info(older))
+    b_label = _rev_label(newer, store.node_info(newer))
+    console = Console()
+    for name in names:
+        status = _device_status(name, a_names, b_names, changes)
+        a_text = store.show(name, older)
+        b_text = store.show(name, newer)
+        for line in device_diff_lines(
+            name,
+            status,
+            a_label,
+            a_text,
+            b_label,
+            b_text,
+            context=context,
+            word_diff=word_diff,
+        ):
+            console.print(line)
+        console.print()
+
+
+def _stat_rows(
+    store: GitStore,
+    names: Sequence[str],
+    a_names: set[str],
+    b_names: set[str],
+    changes: dict[str, str],
+    older: str,
+    newer: str,
+) -> list[dict[str, Any]]:
+    """Build per-device stat rows for ``diff --all --stat``."""
+    rows: list[dict[str, Any]] = []
+    for name in names:
+        status = _device_status(name, a_names, b_names, changes)
+        if status == "unchanged":
+            rows.append({"device": name, "status": status, "added": 0, "removed": 0})
+            continue
+        added, removed = diff_stat_counts(store.show(name, older), store.show(name, newer))
+        rows.append({"device": name, "status": status, "added": added, "removed": removed})
+    return rows
+
+
+def _device_status(
+    name: str, a_names: set[str], b_names: set[str], changes: dict[str, str]
+) -> str:
+    """Classify a device between two revisions: changed/added/removed/unchanged."""
+    if name not in a_names:
+        return "added"
+    if name not in b_names:
+        return "removed"
+    if name in changes:
+        return "changed"
+    return "unchanged"
 
 
 @app.command()
@@ -114,8 +268,12 @@ def history(
         None, "--home", help="Workspace directory (default: $NETEXPLORE_HOME or ~/.netexplore)."
     ),
     limit: int = typer.Option(20, "--limit", "-n", help="Max commits to show."),
+    format_: str = typer.Option("table", "--format", help=HISTORY_FORMAT_HELP),
 ) -> None:
     """List snapshot commits for the configs/ store (optionally one device)."""
+    if format_ not in HISTORY_FORMATS:
+        typer.echo(f"invalid --format {format_!r} (choose {', '.join(HISTORY_FORMATS)})", err=True)
+        raise typer.Exit(code=2)
     store = GitStore(get_workspace(home).repo_path)
     rows = store.log(device, max_count=limit)
     if not rows:
@@ -123,7 +281,10 @@ def history(
         typer.echo(f"no snapshot history{target}")
         return
     console = Console()
-    console.print(history_table(rows))
+    if format_ == "table":
+        console.print(history_table(rows))
+    else:
+        typer.echo(history_text(rows, format_))
 
 
 @app.command()

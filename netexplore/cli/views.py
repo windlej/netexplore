@@ -6,12 +6,23 @@ Typer commands in :mod:`netexplore.cli.main` stay thin and testable.
 
 from __future__ import annotations
 
+import csv
 import difflib
+import io
+import re
 from collections.abc import Sequence
 from typing import Any
 
 from rich.table import Table
 from rich.text import Text
+
+_WORD_RE = re.compile(r"[\w\-./:]+")
+_STATUS_STYLES = {
+    "added": "bold green",
+    "removed": "bold red",
+    "changed": "bold magenta",
+    "unchanged": "dim",
+}
 
 
 def unified_diff_lines(
@@ -49,6 +60,219 @@ def unified_diff_lines(
         else:
             out.append(Text(stripped))
     return out
+
+
+def word_diff_lines(
+    a_name: str,
+    a_text: str,
+    b_name: str,
+    b_text: str,
+    *,
+    context: int = 3,
+) -> list[Text]:
+    """Return a unified diff whose changed lines get intra-line emphasis.
+
+    Changed lines are colored whole-line (green added / red removed) and the
+    exact words that changed are marked bold-inverse so the eye lands on the
+    precise token delta. Empty output means the texts are identical.
+    """
+    a_lines = a_text.splitlines()
+    b_lines = b_text.splitlines()
+    matcher = difflib.SequenceMatcher(None, a_lines, b_lines, autojunk=False)
+    hunks = _line_hunks(
+        matcher.get_opcodes(), context=context, a_len=len(a_lines), b_len=len(b_lines)
+    )
+    if not hunks:
+        return []
+    out: list[Text] = [
+        Text(f"--- {a_name}", style="bold yellow"),
+        Text(f"+++ {b_name}", style="bold yellow"),
+    ]
+    for a_low, a_high, b_low, b_high in hunks:
+        a_len = a_high - a_low
+        b_len = b_high - b_low
+        out.append(
+            Text(f"@@ -{a_low + 1},{a_len} +{b_low + 1},{b_len} @@", style="cyan")
+        )
+        for tag, i1, i2, j1, j2 in _hunk_events(
+            matcher.get_opcodes(), a_low, a_high, b_low, b_high
+        ):
+            if tag == "context":
+                for line in a_lines[i1:i2]:
+                    out.append(Text(line))
+            elif tag == "delete":
+                for line in a_lines[i1:i2]:
+                    out.append(Text(f"-{line}", style="red"))
+            elif tag == "insert":
+                for line in b_lines[j1:j2]:
+                    out.append(Text(f"+{line}", style="green"))
+            else:
+                paired = min(i2 - i1, j2 - j1)
+                for k in range(paired):
+                    out.extend(_word_pair_lines(a_lines[i1 + k], b_lines[j1 + k]))
+                for line in a_lines[i1 + paired : i2]:
+                    out.append(Text(f"-{line}", style="red"))
+                for line in b_lines[j1 + paired : j2]:
+                    out.append(Text(f"+{line}", style="green"))
+    return out
+
+
+def _line_hunks(
+    opcodes: Sequence[tuple[str, int, int, int, int]],
+    *,
+    context: int,
+    a_len: int,
+    b_len: int,
+) -> list[tuple[int, int, int, int]]:
+    """Group change opcodes into hunk spans, padded with ``context`` lines.
+
+    Each hunk is ``(a_low, a_high, b_low, b_high)`` following difflib's
+    convention of *half-open* ranges whose contents include the context. The
+    ranges are clamped to the actual file lengths.
+    """
+    changes = [op for op in opcodes if op[0] != "equal"]
+    if not changes:
+        return []
+    hunks: list[tuple[int, int, int, int]] = []
+    for _tag, i1, i2, j1, j2 in changes:
+        a_low, a_high = max(i1 - context, 0), min(i2 + context, a_len)
+        b_low, b_high = max(j1 - context, 0), min(j2 + context, b_len)
+        if hunks and a_low <= hunks[-1][1]:
+            prev = hunks.pop()
+            hunks.append(
+                (prev[0], max(prev[1], a_high), prev[2], max(prev[3], b_high))
+            )
+        else:
+            hunks.append((a_low, a_high, b_low, b_high))
+    return hunks
+
+
+def _hunk_events(
+    opcodes: Sequence[tuple[str, int, int, int, int]],
+    a_low: int,
+    a_high: int,
+    b_low: int,
+    b_high: int,
+) -> list[tuple[str, int, int, int, int]]:
+    """Slice each opcode to the parts overlapping a hunk span."""
+    events: list[tuple[str, int, int, int, int]] = []
+    for tag, i1, i2, j1, j2 in opcodes:
+        ia1, ia2 = max(i1, a_low), min(i2, a_high)
+        jb1, jb2 = max(j1, b_low), min(j2, b_high)
+        if tag == "equal":
+            if ia1 < ia2:
+                events.append(("context", ia1, ia2, jb1, jb2))
+        elif ia1 < ia2 or jb1 < jb2:
+            events.append((tag, ia1, ia2, jb1, jb2))
+    return events
+
+
+def _word_pair_lines(old_line: str, new_line: str) -> list[Text]:
+    """Render a changed line pair with intra-line word emphasis."""
+    removed = Text(f"-{old_line}", style="red")
+    added = Text(f"+{new_line}", style="green")
+    matcher = difflib.SequenceMatcher(None, old_line, new_line, autojunk=False)
+    for op, i1, i2, j1, j2 in matcher.get_opcodes():
+        if op in ("delete", "replace"):
+            _emphasize_words(removed, old_line, i1, i2, mark="bold red reverse")
+        if op in ("insert", "replace"):
+            _emphasize_words(added, new_line, j1, j2, mark="bold green reverse")
+    return [removed, added]
+
+
+def _emphasize_words(
+    text: Text, content: str, start: int, end: int, *, mark: str
+) -> None:
+    """Bold-inverse the word tokens within ``content[start:end]`` of ``text``."""
+    for token in _WORD_RE.finditer(content[start:end]):
+        pos_a = start + token.start() + 1  # skip the leading +/- marker
+        pos_b = start + token.end() + 1
+        text.stylize(mark, pos_a, pos_b)
+
+
+def diff_stat_counts(a_text: str, b_text: str) -> tuple[int, int]:
+    """Return ``(added, removed)`` non-context line counts between two texts."""
+    matcher = difflib.SequenceMatcher(
+        None, a_text.splitlines(), b_text.splitlines(), autojunk=False
+    )
+    removed = 0
+    added = 0
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag in ("delete", "replace"):
+            removed += i2 - i1
+        if tag in ("insert", "replace"):
+            added += j2 - j1
+    return added, removed
+
+
+def diff_stat_table(rows: Sequence[dict[str, Any]]) -> Table:
+    """Build a per-device change-count table for ``diff --all --stat``."""
+    table = Table(title="Diff stat")
+    table.add_column("Device", style="cyan")
+    table.add_column("Status")
+    table.add_column("Added", justify="right", style="green")
+    table.add_column("Removed", justify="right", style="red")
+    for row in rows:
+        table.add_row(
+            row["device"],
+            row["status"],
+            str(row["added"]),
+            str(row["removed"]),
+        )
+    return table
+
+
+def device_diff_lines(
+    device: str,
+    status: str,
+    a_name: str,
+    a_text: str,
+    b_name: str,
+    b_text: str,
+    *,
+    context: int = 3,
+    word_diff: bool = False,
+) -> list[Text]:
+    """Return the device header plus the diff body for one ``diff --all`` row.
+
+    ``status`` is one of ``changed``/``added``/``removed``/``unchanged``; only
+    the first three carry a diff body (the changed device's config).
+    """
+    out = [Text(f"== {device} [{status}] ==", style=_STATUS_STYLES[status])]
+    if status == "unchanged":
+        return out
+    if word_diff:
+        out.extend(word_diff_lines(a_name, a_text, b_name, b_text, context=context))
+    else:
+        out.extend(unified_diff_lines(a_name, a_text, b_name, b_text, context=context))
+    return out
+
+
+def history_text(
+    rows: Sequence[dict[str, Any]],
+    fmt: str,
+) -> str:
+    """Render ``history`` rows in a machine-friendly format.
+
+    Supported formats: ``oneline`` (``<short-hash> <date> <author-email>
+    <subject>``) and ``csv`` (header + rows).
+    """
+    if fmt == "oneline":
+        lines = [
+            f"{row['commit'][:8]} {row['date']} {row['author_email']} {row['message']}"
+            for row in rows
+        ]
+        return "\n".join(lines)
+    if fmt == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["commit", "date", "author", "author_email", "message"])
+        for row in rows:
+            writer.writerow(
+                [row["commit"], row["date"], row["author"], row["author_email"], row["message"]]
+            )
+        return buf.getvalue().rstrip("\n")
+    raise ValueError(f"unsupported history format: {fmt!r}")
 
 
 def history_table(rows: Sequence[dict[str, Any]]) -> Table:

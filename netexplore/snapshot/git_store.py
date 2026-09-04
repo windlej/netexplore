@@ -93,6 +93,49 @@ class GitStore:
             return ""
         return result.stdout
 
+    def config_files(self, rev: str) -> set[str]:
+        """Return the device names that have a config file at a revision."""
+        self.init_if_needed()
+        result = self._git(
+            "ls-tree", "-r", "--name-only", rev, "--", CONFIGS_DIRNAME, check=False
+        )
+        if result.returncode != 0:
+            return set()
+        names: set[str] = set()
+        for line in result.stdout.splitlines():
+            rel = line.removeprefix(f"{CONFIGS_DIRNAME}/")
+            if rel.endswith(".txt"):
+                names.add(rel[: -len(".txt")])
+        return names
+
+    def changed_configs(self, rev_a: str, rev_b: str) -> dict[str, str]:
+        """Return device name -> change status ('A'/'M'/'D') between revisions.
+
+        Only ``*.txt`` config files are considered; facts sidecars and other
+        files in ``configs/`` are ignored.
+        """
+        self.init_if_needed()
+        result = self._git(
+            "diff",
+            "--name-status",
+            rev_a,
+            rev_b,
+            "--",
+            CONFIGS_DIRNAME,
+            check=False,
+        )
+        if result.returncode != 0:
+            return {}
+        changes: dict[str, str] = {}
+        for line in result.stdout.splitlines():
+            if "\t" not in line:
+                continue
+            status, path = line.split("\t", 1)
+            rel = path.removeprefix(f"{CONFIGS_DIRNAME}/")
+            if rel.endswith(".txt"):
+                changes[rel[: -len(".txt")]] = status[:1]
+        return changes
+
     def log(
         self,
         device_name: str | None = None,
@@ -101,8 +144,8 @@ class GitStore:
     ) -> list[dict[str, str]]:
         """Return recent commits touching the configs/ dir (or one file).
 
-        Each item maps commit/date/author/message. ``device_name=None`` lists
-        history across the whole ``configs/`` tree.
+        Each item maps commit/date/author/author_email/message.
+        ``device_name=None`` lists history across the whole ``configs/`` tree.
         """
         self.init_if_needed()
         pathspec = (
@@ -110,7 +153,7 @@ class GitStore:
             if device_name is None
             else [f"{CONFIGS_DIRNAME}/{safe_device_filename(device_name)}.txt"]
         )
-        fmt = "%H%x09%aI%x09%an%x09%s"
+        fmt = "%H%x09%aI%x09%an%x09%ae%x09%s"
         cmd = [
             "log",
             f"--max-count={max_count}",
@@ -125,13 +168,14 @@ class GitStore:
         entries: list[dict[str, str]] = []
         for line in result.stdout.splitlines():
             parts = line.split("\t")
-            if len(parts) == 4:
+            if len(parts) == 5:
                 entries.append(
                     {
                         "commit": parts[0],
                         "date": parts[1],
                         "author": parts[2],
-                        "message": parts[3],
+                        "author_email": parts[3],
+                        "message": parts[4],
                     }
                 )
         return entries
@@ -176,6 +220,30 @@ class GitStore:
         rev = self._git("rev-parse", "--verify", "--quiet", "HEAD", check=False)
         head = rev.stdout.strip()
         return head or None
+
+    def node_info(self, rev: str) -> dict[str, str] | None:
+        """Return metadata for a git revision, or None if it does not resolve.
+
+        The returned dict maps ``commit``/``date``/``author``/``subject`` so
+        callers can render human-readable diff headers for any revision.
+        """
+        if not self.initialized:
+            return None
+        fmt = "%H%x09%aI%x09%an%x09%s"
+        result = self._git(
+            "log", "-1", "--date=iso-strict", f"--pretty=format:{fmt}", rev, check=False
+        )
+        if result.returncode != 0:
+            return None
+        parts = result.stdout.split("\t")
+        if len(parts) != 4:
+            return None
+        return {
+            "commit": parts[0],
+            "date": parts[1],
+            "author": parts[2],
+            "subject": parts[3],
+        }
 
     def _git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         cmd = ["git", "-C", str(self.repo_path), *args]
