@@ -1,0 +1,115 @@
+"""Git-backed snapshot store (stdlib ``subprocess`` + the ``git`` CLI).
+
+Configs are stored as plain files under ``<repo>/configs/<device>.txt`` and
+tracked in a dedicated git repository (``Workspace.repo_path``). Using git as
+the source of truth gives us change history and vendor-free diffing for free.
+
+Notes:
+
+  * No third-party git library is used -- ``git`` is invoked as a subprocess.
+  * :meth:`GitStore.commit` is idempotent: it only creates a commit when a
+    preceding :meth:`GitStore.write` actually changed a stored config.
+    ``--allow-empty`` commits are never used.
+  * ``write`` only reports *content* changes, so secret rotation never changes
+    a sanitized config and therefore never produces a commit.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+from pathlib import Path
+
+CONFIGS_DIRNAME = "configs"
+GITIGNORE_FILENAME = ".gitignore"
+
+#: Junk that would otherwise be committed accidentally into the snapshot repo.
+DEFAULT_GITIGNORE = """\
+# Netexplore snapshot repository
+__pycache__/
+*.py[cod]
+*.tmp
+*.swp
+.DS_Store
+.~lock.*
+~$*
+"""
+
+_UNSAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+class GitStoreError(RuntimeError):
+    """Raised when a git subprocess invocation fails."""
+
+
+def safe_device_filename(name: str) -> str:
+    """Sanitize a device name into a safe, deterministic snapshot filename."""
+    safe = _UNSAFE_NAME.sub("_", name.strip()).lstrip(".")
+    if not safe:
+        raise GitStoreError(f"device name {name!r} yields an empty filename")
+    return safe
+
+
+class GitStore:
+    """Manage the git snapshot repository on disk."""
+
+    def __init__(self, repo_path: str | Path) -> None:
+        self.repo_path = Path(repo_path).expanduser()
+        self.configs_dir = self.repo_path / CONFIGS_DIRNAME
+
+    @property
+    def initialized(self) -> bool:
+        """Whether a git repository already exists at ``repo_path``."""
+        return (self.repo_path / ".git").exists()
+
+    def init_if_needed(self) -> None:
+        """Create the repo (and .gitignore) if it does not exist yet."""
+        self.repo_path.mkdir(parents=True, exist_ok=True)
+        if not self.initialized:
+            self._git("init", "-q")
+        gitignore = self.repo_path / GITIGNORE_FILENAME
+        if not gitignore.exists():
+            gitignore.write_text(DEFAULT_GITIGNORE, encoding="utf-8")
+        self.configs_dir.mkdir(parents=True, exist_ok=True)
+
+    def config_path(self, device_name: str) -> Path:
+        """Return the on-disk path for a device's sanitized config."""
+        return self.configs_dir / f"{safe_device_filename(device_name)}.txt"
+
+    def write(self, device_name: str, sanitized_config: str) -> bool:
+        """Store a sanitized config; return True if the file content changed."""
+        self.init_if_needed()
+        path = self.config_path(device_name)
+        current = path.read_text(encoding="utf-8") if path.exists() else None
+        if current == sanitized_config:
+            return False
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(sanitized_config, encoding="utf-8")
+        return True
+
+    def commit(self, message: str) -> str | None:
+        """Commit pending changes and return the commit hash, or None if no
+        changes are staged."""
+        self.init_if_needed()
+        self._git("add", "-A")
+        diff = self._git("diff", "--cached", "--quiet", check=False)
+        if diff.returncode == 0:
+            return None
+        self._git("commit", "-m", message)
+        return self.head()
+
+    def head(self) -> str | None:
+        """Return the current HEAD commit hash, or None if no commits exist."""
+        if not self.initialized:
+            return None
+        rev = self._git("rev-parse", "--verify", "--quiet", "HEAD", check=False)
+        head = rev.stdout.strip()
+        return head or None
+
+    def _git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        cmd = ["git", "-C", str(self.repo_path), *args]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if check and result.returncode != 0:
+            stderr = result.stderr.strip()
+            raise GitStoreError(f"git {' '.join(args)} failed: {stderr or 'unknown error'}")
+        return result
