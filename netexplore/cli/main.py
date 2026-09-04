@@ -451,5 +451,17 @@ def export_excalidraw(
     typer.echo(f"wrote {output_path}")
 
 
+@app.command()
+def tui(
+    home: str | None = typer.Option(
+        None, "--home", help="Workspace directory (default: $NETEXPLORE_HOME or ~/.netexplore)."
+    ),
+) -> None:
+    """Launch the Textual TUI dashboard."""
+    from netexplore.tui import run_tui
+
+    run_tui(home)
+
+
 if __name__ == "__main__":
     app()
