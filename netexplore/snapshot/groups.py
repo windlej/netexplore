@@ -15,6 +15,10 @@ app-dir SQLite database (M4 decision), so the change stays strictly additive.
 
 The group branch only *defines* membership; the engine commits snapshots to the
 current branch and never mutates the group branch.
+
+``read_run`` / ``list_runs`` are the single read path for that ``runs/`` JSON
+layer: the CLI ``snapshot-group list`` view and the TUI "Group Runs" screen both
+consume these helpers instead of parsing the metadata themselves.
 """
 
 from __future__ import annotations
@@ -41,6 +45,37 @@ def group_from_branch(branch: str) -> str | None:
         return None
     name = branch[len(GROUP_BRANCH_PREFIX) :]
     return name or None
+
+
+def read_run(path: Path) -> GroupRun | None:
+    """Load a single group-run record from a ``runs/`` JSON file.
+
+    Returns None when the file is unreadable, not JSON, or missing the
+    ``name``/``group`` keys, so a corrupted metadata record never breaks the
+    listing views.
+    """
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or "name" not in payload or "group" not in payload:
+        return None
+    return GroupRun.from_dict(payload)
+
+
+def list_runs(runs_dir: Path, group: str | None = None) -> list[GroupRun]:
+    """Return group runs stored under ``runs/``, newest first.
+
+    ``group`` optionally filters to a single group's runs. Records that fail
+    :func:`read_run` are skipped rather than raised.
+    """
+    runs: list[GroupRun] = [
+        run
+        for path in runs_dir.glob("*.json")
+        if (run := read_run(path)) is not None and (group is None or run.group == group)
+    ]
+    runs.sort(key=lambda run: run.name, reverse=True)
+    return runs
 
 
 def _now_iso() -> str:
@@ -103,6 +138,36 @@ class GroupRun:
                 for record in self.records
             ],
         }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> GroupRun:
+        """Deserialize a ``runs/`` JSON record back into a GroupRun."""
+        records = [
+            SnapshotRecord(
+                snapshot_id=str(record.get("snapshot_id") or ""),
+                ts=str(record.get("ts") or ""),
+                device=str(record["device"]),
+                git_commit=record.get("git_commit"),
+                outcome=str(record["outcome"]),
+                error=record.get("error"),
+            )
+            for record in payload.get("records", [])
+        ]
+        return cls(
+            name=str(payload["name"]),
+            group=str(payload["group"]),
+            date=str(payload["date"]),
+            index=int(payload.get("index", 0)),
+            ts=str(payload["ts"]),
+            branch=str(payload["branch"]),
+            devices=[str(device) for device in payload.get("devices", [])],
+            live_devices=[str(device) for device in payload.get("live_devices", [])],
+            records=records,
+            uncommitted=[
+                (str(row["device"]), int(row["added"]), int(row["removed"]))
+                for row in payload.get("uncommitted", [])
+            ],
+        )
 
 
 class GroupSnapshotter:

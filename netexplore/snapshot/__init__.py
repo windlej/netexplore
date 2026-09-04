@@ -46,6 +46,8 @@ __all__ = [
     "GroupRun",
     "GroupSnapshotter",
     "group_from_branch",
+    "list_runs",
+    "read_run",
 ]
 
 
@@ -261,4 +263,6 @@ from netexplore.snapshot.groups import (  # noqa: E402
     GroupRun,
     GroupSnapshotter,
     group_from_branch,
+    list_runs,
+    read_run,
 )

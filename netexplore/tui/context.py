@@ -14,6 +14,7 @@ from netexplore.config.settings import Workspace
 from netexplore.discovery import DiscoveryEngine
 from netexplore.render.graph import Topology
 from netexplore.snapshot.git_store import GitStore
+from netexplore.snapshot.groups import GroupRun, list_runs
 from netexplore.store import catalog
 
 
@@ -65,6 +66,10 @@ class WorkspaceContext:
 
     def git_history(self) -> list[dict[str, str]]:
         return GitStore(self.workspace.repo_path).log(max_count=50)
+
+    def group_runs(self) -> list[GroupRun]:
+        """Group-run metadata read from the workspace ``runs/`` directory."""
+        return list_runs(self.workspace.runs_dir)
 
     def topology(self) -> Topology:
         return DiscoveryEngine(self.workspace).topology()

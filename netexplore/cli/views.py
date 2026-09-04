@@ -1,7 +1,10 @@
 """Rendering helpers for the CLI diff, history, and VLAN views.
 
 Pure-ish helpers that build colored rich output from git/sqlite data so the
-Typer commands in :mod:`netexplore.cli.main` stay thin and testable.
+Typer commands in :mod:`netexplore.cli.main` stay thin and testable. The group
+run views (``group_runs_table`` / ``group_runs_text``) read the same ``runs/``
+JSON metadata that ``netexplore.snapshot.groups.list_runs`` exposes, keeping
+the CLI and TUI on one read path.
 """
 
 from __future__ import annotations
@@ -15,6 +18,9 @@ from typing import Any
 
 from rich.table import Table
 from rich.text import Text
+
+from netexplore.snapshot import SnapshotRecord
+from netexplore.snapshot.groups import GroupRun
 
 _WORD_RE = re.compile(r"[\w\-./:]+")
 _STATUS_STYLES = {
@@ -380,3 +386,141 @@ def vlan_table(rows: Sequence[dict[str, Any]]) -> Table:
             row["interfaces"] or "",
         )
     return table
+
+
+# ---------------------------------------------------------------------------
+# Group runs (M10): render the runs/ JSON metadata layer
+# ---------------------------------------------------------------------------
+
+
+def _device_run_label(device: dict[str, str]) -> str:
+    """Compact per-device run summary: ``name outcome @commit`` or ``name failed: err``."""
+    commit = f" @{device['git_commit'][:8]}" if device["git_commit"] else ""
+    error = f": {device['error']}" if device["error"] else ""
+    return f"{device['device']} {device['outcome']}{commit}{error}"
+
+
+def _device_run_rows(records: Sequence[SnapshotRecord]) -> list[dict[str, str]]:
+    """Flatten a run's snapshot records into per-device row dicts."""
+    return [
+        {
+            "device": record.device,
+            "outcome": record.outcome,
+            "git_commit": record.git_commit or "",
+            "error": record.error or "",
+        }
+        for record in records
+    ]
+
+
+def group_run_rows(runs: Sequence[GroupRun]) -> list[dict[str, Any]]:
+    """Flatten group runs into row dicts for the table and csv renderers."""
+    rows: list[dict[str, Any]] = []
+    for run in runs:
+        ok = sum(1 for record in run.records if record.outcome == "ok")
+        rows.append(
+            {
+                "name": run.name,
+                "group": run.group,
+                "date": run.date,
+                "ts": run.ts,
+                "branch": run.branch,
+                "live": len(run.live_devices),
+                "recorded": len(run.records),
+                "ok": ok,
+                "failed": len(run.records) - ok,
+                "devices": _device_run_rows(run.records),
+            }
+        )
+    return rows
+
+
+def group_runs_table(rows: Sequence[dict[str, Any]]) -> Table:
+    """Build a rich table of ``runs/`` metadata, one row per run."""
+    table = Table(title="Group Runs")
+    table.add_column("Name", style="cyan")
+    table.add_column("Group")
+    table.add_column("Date")
+    table.add_column("Time")
+    table.add_column("Branch")
+    table.add_column("Live", justify="right")
+    table.add_column("Recorded", justify="right")
+    table.add_column("OK", justify="right", style="green")
+    table.add_column("Failed", justify="right", style="red")
+    table.add_column("Devices")
+    for row in rows:
+        table.add_row(
+            row["name"],
+            row["group"],
+            row["date"],
+            (row["ts"] or "")[:16],
+            row["branch"],
+            str(row["live"]),
+            str(row["recorded"]),
+            str(row["ok"]),
+            str(row["failed"]),
+            ", ".join(_device_run_label(device) for device in row["devices"]),
+        )
+    return table
+
+
+def group_runs_text(rows: Sequence[dict[str, Any]], fmt: str) -> str:
+    """Render ``group-runs list`` rows in csv, mirroring ``history``/``devices``."""
+    if fmt != "csv":
+        raise ValueError(f"unsupported group-runs format: {fmt!r}")
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["name", "group", "date", "ts", "branch", "live", "recorded", "ok", "failed", "devices"])
+    for row in rows:
+        writer.writerow(
+            [
+                row["name"],
+                row["group"],
+                row["date"],
+                row["ts"],
+                row["branch"],
+                row["live"],
+                row["recorded"],
+                row["ok"],
+                row["failed"],
+                "; ".join(_device_run_label(device) for device in row["devices"]),
+            ]
+        )
+    return buf.getvalue().rstrip("\n")
+
+
+def group_run_summary_lines(runs: Sequence[GroupRun]) -> list[str]:
+    """Per-group totals plus a grand total over the listed runs.
+
+    Device and live-device sets are unioned across each group's runs so a
+    device counted once in a multi-run group is not double-counted; run and
+    snapshot counts are summed.
+    """
+    grouped: dict[str, dict[str, Any]] = {}
+    for run in runs:
+        entry = grouped.setdefault(
+            run.group, {"devices": set(), "live": set(), "runs": 0, "recorded": 0}
+        )
+        entry["devices"].update(run.devices)
+        entry["live"].update(run.live_devices)
+        entry["runs"] += 1
+        entry["recorded"] += len(run.records)
+
+    lines: list[str] = []
+    for group in sorted(grouped):
+        entry = grouped[group]
+        lines.append(
+            f"{group}: {entry['runs']} run(s), {len(entry['live'])}/{len(entry['devices'])} "
+            f"device(s) live, {entry['recorded']} snapshot(s) catalogued"
+        )
+    total_run_groups = len(grouped)
+    total_runs = sum(entry["runs"] for entry in grouped.values())
+    total_devices = {device for entry in grouped.values() for device in entry["devices"]}
+    total_live = {device for entry in grouped.values() for device in entry["live"]}
+    total_recorded = sum(entry["recorded"] for entry in grouped.values())
+    lines.append(
+        f"TOTAL: {total_run_groups} group(s), {total_runs} run(s), "
+        f"{len(total_live)}/{len(total_devices)} device(s) live, "
+        f"{total_recorded} snapshot(s) catalogued"
+    )
+    return lines

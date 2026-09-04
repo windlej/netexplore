@@ -1,10 +1,11 @@
 """Textual TUI for netexplore (M8).
 
-The whole dashboard is a ``NetExploreApp``: six screens (Dashboard, Devices,
-VLANs, Topology, Snapshots, Configs) navigable via a sidebar, single-key
-shortcuts, or the command palette. The screens read the same catalog rows,
-git history, and topology graph as the CLI commands, so the TUI never shows a
-different picture of a workspace than the command line does.
+The whole dashboard is a ``NetExploreApp``: seven screens (Dashboard, Devices,
+VLANs, Topology, Snapshots, Group Runs, Configs) navigable via a sidebar,
+single-key shortcuts, or the command palette. The screens read the same catalog
+rows, git history, topology graph, and group-run metadata as the CLI commands,
+so the TUI never shows a different picture of a workspace than the command line
+does.
 """
 
 from __future__ import annotations

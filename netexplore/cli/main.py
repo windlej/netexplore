@@ -23,6 +23,10 @@ from netexplore.cli.views import (
     devices_text,
     diff_stat_counts,
     diff_stat_table,
+    group_run_rows,
+    group_run_summary_lines,
+    group_runs_table,
+    group_runs_text,
     history_table,
     history_text,
     stats_table,
@@ -38,6 +42,7 @@ from netexplore.snapshot import (
     GroupRun,
     GroupSnapshotter,
     SnapshotEngine,
+    list_runs,
 )
 from netexplore.snapshot.git_store import GitStore, GitStoreError
 from netexplore.store import catalog
@@ -54,6 +59,8 @@ HISTORY_FORMAT_HELP = "Output format: table, oneline, or csv."
 TOPOLOGY_FORMATS = ("ascii", "list")
 DEVICE_FORMATS = ("table", "csv")
 DEVICE_FORMAT_HELP = "Output format: table or csv."
+GROUP_RUN_FORMATS = ("table", "csv")
+GROUP_RUN_FORMAT_HELP = "Output format: table or csv."
 
 
 @app.callback()
@@ -104,8 +111,18 @@ def snapshot(
         typer.echo(f"{record.device}: {status} (commit {record.git_commit})")
 
 
-@app.command()
-def snapshot_group(
+snapshot_group_app = typer.Typer(
+    name="snapshot-group",
+    help="Collect snapshots for a group's devices, or list past group runs.",
+    no_args_is_help=True,
+    invoke_without_command=True,
+)
+app.add_typer(snapshot_group_app)
+
+
+@snapshot_group_app.callback()
+def snapshot_group_callback(
+    ctx: typer.Context,
     group: str | None = typer.Option(
         None, "--group", "-g", help="Snapshot a single group by name."
     ),
@@ -122,8 +139,12 @@ def snapshot_group(
     devices are those with a ``.facts.json`` sidecar on that branch, including
     head devices whose facts live in ``head_facts/``. Each run is named
     ``<group>-<YYYYMMDD>-<index>`` and a JSON run record is written under the
-    workspace app directory alongside the SQLite snapshot metadata.
+    workspace app directory alongside the SQLite snapshot metadata. Without a
+    subcommand this callback runs the fan-out; ``list`` shows the recorded run
+    metadata instead.
     """
+    if ctx.invoked_subcommand is not None:
+        return
     if (group is not None) == all_groups:
         typer.echo("provide exactly one of --group <name> or --all", err=True)
         raise typer.Exit(code=2)
@@ -150,6 +171,40 @@ def snapshot_group(
 
     for run in runs:
         _render_group_run(run, workspace.runs_dir)
+
+
+@snapshot_group_app.command("list")
+def snapshot_group_list(
+    group: str | None = typer.Option(
+        None, "--group", "-g", help="Show runs for a single group only."
+    ),
+    format_: str = typer.Option("table", "--format", help=GROUP_RUN_FORMAT_HELP),
+    home: str | None = typer.Option(
+        None, "--home", help="Workspace directory (default: $NETEXPLORE_HOME or ~/.netexplore)."
+    ),
+) -> None:
+    """List group snapshot runs recorded in the workspace ``runs/`` directory.
+
+    Each row is one run (name, group, date, timestamp, branch, live/catalogued
+    counts, and per-device outcome). ``--format csv`` mirrors ``history`` and
+    ``devices`` for scripting.
+    """
+    if format_ not in GROUP_RUN_FORMATS:
+        typer.echo(f"invalid --format {format_!r} (choose {', '.join(GROUP_RUN_FORMATS)})", err=True)
+        raise typer.Exit(code=2)
+    workspace = get_workspace(home)
+    runs = list_runs(workspace.runs_dir, group=group)
+    if not runs:
+        target = f" for group {group!r}" if group else ""
+        typer.echo(f"no group runs found{target} (run snapshot-group first)", err=True)
+        raise typer.Exit(code=1)
+    rows = group_run_rows(runs)
+    if format_ == "table":
+        Console().print(group_runs_table(rows))
+        for line in group_run_summary_lines(runs):
+            typer.echo(line)
+    else:
+        typer.echo(group_runs_text(rows, format_))
 
 
 def _render_group_run(run: GroupRun, runs_dir: Path) -> None:

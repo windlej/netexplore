@@ -1,10 +1,10 @@
-"""The six netexplore TUI screens: Dashboard, Devices, VLANs, Topology,
-Snapshots, and Configs.
+"""The seven netexplore TUI screens: Dashboard, Devices, VLANs, Topology,
+Snapshots, Group Runs, and Configs.
 
 Each screen composes the shared sidebar shell from :class:`BaseScreen` and
-renders the same catalog rows, git history, and topology graph that the CLI
-commands read, reusing the rich builders in :mod:`netexplore.cli.views` where
-they already fit.
+renders the same catalog rows, git history, topology graph, and group-run
+metadata that the CLI commands read, reusing the rich builders in
+:mod:`netexplore.cli.views` where they already fit.
 """
 
 from __future__ import annotations
@@ -19,7 +19,15 @@ from textual.screen import Screen
 from textual.widgets import Footer, OptionList, Static
 from textual.widgets.option_list import Option
 
-from netexplore.cli.views import device_table, history_table, stats_table, vlan_table
+from netexplore.cli.views import (
+    device_table,
+    group_run_rows,
+    group_run_summary_lines,
+    group_runs_table,
+    history_table,
+    stats_table,
+    vlan_table,
+)
 from netexplore.render import layered_layout, render_ascii
 from netexplore.tui.context import ContextHolder, WorkspaceContext
 from netexplore.tui.widgets import EmptyHint, Sidebar, StatCards, empty_hint_text
@@ -30,6 +38,7 @@ SCREEN_ORDER: tuple[tuple[str, str], ...] = (
     ("vlans", "VLANs"),
     ("topology", "Topology"),
     ("snapshots", "Snapshots"),
+    ("group-runs", "Group Runs"),
     ("configs", "Configs"),
 )
 
@@ -273,6 +282,26 @@ class SnapshotsScreen(BaseScreen):
             yield Static(snapshot_index_table(index), id="snapshot-index")
             if history:
                 yield Static(history_table(history), id="history-table")
+
+
+class GroupRunsScreen(BaseScreen):
+    """Per-run group snapshot metadata from the ``runs/`` directory."""
+
+    screen_id = "group-runs"
+    TITLE = "Group Runs"
+
+    def body(self) -> ComposeResult:
+        runs = self.context.group_runs()
+        with VerticalScroll(id="scroll"), Vertical(id="content"):
+            if not runs:
+                yield EmptyHint()
+                return
+            yield Static(group_runs_table(group_run_rows(runs)), id="group-runs-table")
+            yield Static(
+                "\n".join(group_run_summary_lines(runs)),
+                id="group-runs-summary",
+                markup=False,
+            )
 
 
 class ConfigsScreen(BaseScreen):

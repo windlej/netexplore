@@ -23,6 +23,7 @@ from netexplore.tui.screens import (
     ConfigsScreen,
     DashboardScreen,
     DevicesScreen,
+    GroupRunsScreen,
     SnapshotsScreen,
     TopologyScreen,
     VLANsScreen,
@@ -34,6 +35,7 @@ SCREENS: dict[str, Callable[[], Screen[Any]]] = {
     "vlans": VLANsScreen,
     "topology": TopologyScreen,
     "snapshots": SnapshotsScreen,
+    "group-runs": GroupRunsScreen,
     "configs": ConfigsScreen,
 }
 
@@ -73,7 +75,7 @@ def _open_command(provider: NavProvider, screen_id: str) -> Callable[[], Awaitab
 
 
 class NetExploreApp(App[None]):
-    """Six-screen dashboard over a netexplore workspace."""
+    """Seven-screen dashboard over a netexplore workspace."""
 
     TITLE = "netexplore"
     SUB_TITLE = f"netexplore {__version__}"
@@ -90,6 +92,7 @@ class NetExploreApp(App[None]):
         Binding("l", "open_vlans", "VLANs", show=False),
         Binding("t", "open_topology", "Topology", show=False),
         Binding("s", "open_snapshots", "Snapshots", show=False),
+        Binding("g", "open_group_runs", "Group Runs", show=False),
         Binding("c", "open_configs", "Configs", show=False),
     ]
     AUTO_FOCUS = "#nav"
@@ -121,6 +124,9 @@ class NetExploreApp(App[None]):
 
     def action_open_snapshots(self) -> None:
         self._nav_to("snapshots")
+
+    def action_open_group_runs(self) -> None:
+        self._nav_to("group-runs")
 
     def action_open_configs(self) -> None:
         self._nav_to("configs")
