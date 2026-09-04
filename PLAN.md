@@ -48,7 +48,12 @@ Decisions locked in:
 - **M6** Topology: discovery crawl, graph model, layered layout, ASCII renderer, excalidraw export.
 - **M7** SQLite catalog: VLAN docs, device metadata, snapshot index.
 - **M8** Textual TUI: Dashboard / Devices / VLANs / Topology / Snapshots / Configs screens.
-- **M9** Tests (fake-netmiko per vendor, git/sqlite temp harnesses, TUI pilot), README + cron examples, polish.
+- **M9** `snapshot-group [-g <group>|--all]`: groups defined by a `netexplore/group-<group>`
+  branch's facts sidecars (`configs/` + `head_facts/`), uncommitted `diff --stat` report, one
+  snapshot run per group's live subset, run names `<group>-<YYYYMMDD>-<index>`, JSON run metadata
+  in the app-dir `runs/` alongside the SQLite snapshot index.
+- **M10** Tests (fake-netmiko per vendor, git/sqlite temp harnesses, TUI pilot), README + cron
+  examples, polish.
 
 Each phase is committed to git; a handoff prompt is provided at the end of each phase for a fresh
 conversation.

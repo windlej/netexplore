@@ -42,6 +42,10 @@ __all__ = [
     "SnapshotEngine",
     "SnapshotError",
     "SnapshotRecord",
+    "GROUP_BRANCH_PREFIX",
+    "GroupRun",
+    "GroupSnapshotter",
+    "group_from_branch",
 ]
 
 
@@ -82,11 +86,18 @@ class SnapshotEngine:
         self.workspace = workspace
         self._sanitizer = sanitizer or Sanitizer()
 
-    def snapshot_devices(self, device_names: list[str]) -> list[SnapshotRecord]:
-        """Snapshot the given devices (by inventory name)."""
+    def snapshot_devices(
+        self, device_names: list[str], *, run_name: str | None = None
+    ) -> list[SnapshotRecord]:
+        """Snapshot the given devices (by inventory name).
+
+        ``run_name`` optionally names the batch (used by ``snapshot-group`` to
+        tag commits ``<group>-<YYYYMMDD>-<index>``); it defaults to a plain
+        device-count summary.
+        """
         inventory = load_inventory(self.workspace.inventory_path)
         devices = [inventory.device(name) for name in device_names]
-        return self._run(inventory, devices)
+        return self._run(inventory, devices, run_name=run_name)
 
     def snapshot_all(self) -> list[SnapshotRecord]:
         """Snapshot every device in the inventory."""
@@ -94,7 +105,13 @@ class SnapshotEngine:
         return self._run(inventory, inventory.devices)
 
     # -- internals ---------------------------------------------------------------
-    def _run(self, inventory: Inventory, devices: list[Device]) -> list[SnapshotRecord]:
+    def _run(
+        self,
+        inventory: Inventory,
+        devices: list[Device],
+        *,
+        run_name: str | None = None,
+    ) -> list[SnapshotRecord]:
         load_builtin_platforms()
         self.workspace.ensure_dirs()
         store = GitStore(self.workspace.repo_path)
@@ -108,7 +125,11 @@ class SnapshotEngine:
                 pending.append(self._collect_one(store, inventory, device))
 
             changed = any(collected.changed for collected in pending)
-            commit = store.commit(self._commit_message(devices)) if changed else store.head()
+            commit = (
+                store.commit(self._commit_message(devices, run_name=run_name))
+                if changed
+                else store.head()
+            )
             ts = _now_iso()
 
             records: list[SnapshotRecord] = []
@@ -227,6 +248,17 @@ class SnapshotEngine:
         return SnapshotRecord(**row)
 
     @staticmethod
-    def _commit_message(devices: list[Device]) -> str:
+    def _commit_message(devices: list[Device], *, run_name: str | None = None) -> str:
         names = ", ".join(d.name for d in devices)
-        return f"snapshot: {len(devices)} device(s): {names}"
+        prefix = f"snapshot-group {run_name}" if run_name else "snapshot"
+        return f"{prefix}: {len(devices)} device(s): {names}"
+
+
+# Group snapshot runs (M9) are re-exported here, after SnapshotEngine is
+# defined, so the group module can reuse the engine without a circular import.
+from netexplore.snapshot.groups import (  # noqa: E402
+    GROUP_BRANCH_PREFIX,
+    GroupRun,
+    GroupSnapshotter,
+    group_from_branch,
+)

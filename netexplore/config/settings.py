@@ -4,6 +4,7 @@ A *workspace* is a directory holding:
   * ``inventory.yaml``        - device inventory (M1)
   * ``repo/``                 - the git snapshot repository (M3)
   * ``netexplore.db``         - SQLite catalog (M7)
+  * ``runs/``                 - per-run snapshot-group metadata (M9)
 
 The workspace resolves from (in priority order):
   1. the ``--home`` CLI option / explicit argument,
@@ -23,6 +24,7 @@ INVENTORY_FILENAME = "inventory.yaml"
 REPO_DIRNAME = "repo"
 DB_FILENAME = "netexplore.db"
 LOGS_DIRNAME = "logs"
+RUNS_DIRNAME = "runs"
 
 
 def default_home() -> Path:
@@ -55,11 +57,16 @@ class Workspace:
     def logs_dir(self) -> Path:
         return self.home / LOGS_DIRNAME
 
+    @property
+    def runs_dir(self) -> Path:
+        return self.home / RUNS_DIRNAME
+
     def ensure_dirs(self) -> None:
         """Create the workspace directory tree if needed."""
         self.home.mkdir(parents=True, exist_ok=True)
         self.repo_path.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
 
 
 def get_workspace(home: str | Path | None = None) -> Workspace:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import typer
@@ -32,7 +33,12 @@ from netexplore.cli.views import (
 from netexplore.config.settings import get_workspace
 from netexplore.discovery import DiscoveryEngine
 from netexplore.render import edge_list_lines, layered_layout, render_ascii, to_excalidraw
-from netexplore.snapshot import SnapshotEngine
+from netexplore.snapshot import (
+    GROUP_BRANCH_PREFIX,
+    GroupRun,
+    GroupSnapshotter,
+    SnapshotEngine,
+)
 from netexplore.snapshot.git_store import GitStore, GitStoreError
 from netexplore.store import catalog
 
@@ -96,6 +102,72 @@ def snapshot(
     for record in records:
         status = "ok" if record.outcome == "ok" else f"failed: {record.error}"
         typer.echo(f"{record.device}: {status} (commit {record.git_commit})")
+
+
+@app.command()
+def snapshot_group(
+    group: str | None = typer.Option(
+        None, "--group", "-g", help="Snapshot a single group by name."
+    ),
+    all_groups: bool = typer.Option(
+        False, "--all", "-a", help="Snapshot every group branch in the store."
+    ),
+    home: str | None = typer.Option(
+        None, "--home", help="Workspace directory (default: $NETEXPLORE_HOME or ~/.netexplore)."
+    ),
+) -> None:
+    """Collect snapshots for the devices of one or more groups.
+
+    A group is covered by a git branch named ``netexplore/group-<group>``; its
+    devices are those with a ``.facts.json`` sidecar on that branch, including
+    head devices whose facts live in ``head_facts/``. Each run is named
+    ``<group>-<YYYYMMDD>-<index>`` and a JSON run record is written under the
+    workspace app directory alongside the SQLite snapshot metadata.
+    """
+    if (group is not None) == all_groups:
+        typer.echo("provide exactly one of --group <name> or --all", err=True)
+        raise typer.Exit(code=2)
+
+    workspace = get_workspace(home)
+    snapshotter = GroupSnapshotter(workspace)
+    try:
+        if all_groups:
+            groups = snapshotter.group_branches()
+            if not groups:
+                typer.echo(
+                    "no group branches found (create a branch like "
+                    f"{GROUP_BRANCH_PREFIX}<group>)",
+                    err=True,
+                )
+                raise typer.Exit(code=1)
+            runs = [snapshotter.snapshot(name, branch) for name, branch in sorted(groups.items())]
+        else:
+            assert group is not None
+            runs = [snapshotter.snapshot(group, f"{GROUP_BRANCH_PREFIX}{group}")]
+    except (GitStoreError, RuntimeError, KeyError) as exc:
+        typer.echo(f"snapshot-group failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    for run in runs:
+        _render_group_run(run, workspace.runs_dir)
+
+
+def _render_group_run(run: GroupRun, runs_dir: Path) -> None:
+    """Render one finished group run: membership, uncommitted stat, records."""
+    typer.echo(f"group {run.group}: {len(run.live_devices)}/{len(run.devices)} device(s) live")
+    if run.uncommitted:
+        for device, added, removed in run.uncommitted:
+            typer.echo(f"  ~ {device}: {added} insertions(+), {removed} deletions(-) (uncommitted)")
+    else:
+        typer.echo("  ~ no uncommitted changes")
+    for record in run.records:
+        status = "ok" if record.outcome == "ok" else f"failed: {record.error or 'unknown error'}"
+        commit = f" (commit {record.git_commit})" if record.git_commit else ""
+        typer.echo(f"  {record.device}: {status}{commit}")
+    if not run.records:
+        typer.echo("  (no live devices to snapshot)")
+    typer.echo(f"  snapshot {run.name}")
+    typer.echo(f"  wrote {runs_dir / f'{run.name}.json'}")
 
 
 @app.command()

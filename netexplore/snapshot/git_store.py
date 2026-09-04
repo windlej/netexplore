@@ -22,6 +22,7 @@ import subprocess
 from pathlib import Path
 
 CONFIGS_DIRNAME = "configs"
+HEAD_FACTS_DIRNAME = "head_facts"
 GITIGNORE_FILENAME = ".gitignore"
 
 #: Junk that would otherwise be committed accidentally into the snapshot repo.
@@ -224,6 +225,29 @@ class GitStore:
             names.append(path.name[: -len(".facts.json")])
         return sorted(names)
 
+    def facts_files(self, rev: str) -> dict[str, list[str]]:
+        """Return device name -> facts locations at a revision.
+
+        Sidecars are stored as ``configs/<name>.facts.json``; head-site
+        devices record their facts as ``head_facts/<name>.facts.json``. The
+        value lists every directory the device has facts in at ``rev``, which
+        is how M9 resolves a group's device membership from its branch.
+        """
+        self.init_if_needed()
+        out: dict[str, list[str]] = {}
+        for directory in (CONFIGS_DIRNAME, HEAD_FACTS_DIRNAME):
+            result = self._git(
+                "ls-tree", "-r", "--name-only", rev, "--", directory, check=False
+            )
+            if result.returncode != 0:
+                continue
+            for line in result.stdout.splitlines():
+                rel = line.removeprefix(f"{directory}/")
+                if rel.endswith(".facts.json"):
+                    name = rel[: -len(".facts.json")]
+                    out.setdefault(name, []).append(directory)
+        return out
+
     def commit(self, message: str) -> str | None:
         """Commit pending changes and return the commit hash, or None if no
         changes are staged."""
@@ -242,6 +266,16 @@ class GitStore:
         rev = self._git("rev-parse", "--verify", "--quiet", "HEAD", check=False)
         head = rev.stdout.strip()
         return head or None
+
+    def branches(self) -> list[str]:
+        """Return local branch short names (e.g. ``main``, ``netexplore/group-dc1``)."""
+        self.init_if_needed()
+        result = self._git(
+            "for-each-ref", "--format=%(refname:short)", "refs/heads", check=False
+        )
+        if result.returncode != 0:
+            return []
+        return [branch for branch in result.stdout.splitlines() if branch]
 
     def node_info(self, rev: str) -> dict[str, str] | None:
         """Return metadata for a git revision, or None if it does not resolve.
