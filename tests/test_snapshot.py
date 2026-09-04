@@ -7,6 +7,7 @@ secrets never appear in any file under the snapshot repo.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from netexplore.config.settings import Workspace
@@ -224,6 +225,35 @@ def test_engine_records_failed_outcome_in_db(tmp_path: Path, monkeypatch) -> Non
     assert row is not None
     assert row[0] == "failed"
     assert row[1] == failed.error
+
+
+def test_engine_persists_facts_sidecar_and_catalog(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """M4: the engine writes a structured sidecar and populates the catalog."""
+    from netexplore.snapshot import netmiko
+
+    workspace = _make_workspace(tmp_path)
+    monkeypatch.setenv("NETEXPLORE_TEST_PW", "cisco123")
+    monkeypatch.setattr(netmiko, "ConnectHandler", _FakeConn)
+
+    records = SnapshotEngine(workspace).snapshot_devices(["core-rtr01"])
+    assert records[0].outcome == "ok"
+
+    sidecar = workspace.repo_path / "configs" / "core-rtr01.facts.json"
+    assert sidecar.exists()
+    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert "vlans" in payload
+    assert "facts" in payload
+
+    import sqlite3
+
+    conn = sqlite3.connect(str(workspace.db_path))
+    try:
+        devices = conn.execute("SELECT name FROM devices").fetchall()
+        assert ("core-rtr01",) in devices
+    finally:
+        conn.close()
 
 
 def test_inventory_roundtrip_for_engine(

@@ -15,6 +15,7 @@ The whole loop is non-interactive and cron-safe.
 
 from __future__ import annotations
 
+import json
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -28,9 +29,11 @@ from netexplore.inventory.loader import load_inventory
 from netexplore.inventory.models import Device, Inventory
 from netexplore.platforms import get_platform, load_builtin_platforms
 from netexplore.platforms.base import PlatformDriver
+from netexplore.platforms.types import CollectedState
 from netexplore.snapshot import snapshots_db
 from netexplore.snapshot.git_store import GitStore, GitStoreError
 from netexplore.snapshot.sanitizer import Sanitizer
+from netexplore.store import catalog
 
 __all__ = [
     "GitStore",
@@ -56,6 +59,16 @@ class SnapshotRecord:
     git_commit: str | None
     outcome: str
     error: str | None = None
+
+
+@dataclass
+class _Collected:
+    """Internal per-device snapshot result bundle."""
+
+    device: Device
+    record: SnapshotRecord
+    state: CollectedState | None
+    changed: bool
 
 
 def _now_iso() -> str:
@@ -87,56 +100,91 @@ class SnapshotEngine:
         store = GitStore(self.workspace.repo_path)
         store.init_if_needed()
         conn = snapshots_db.open_db(self.workspace.db_path)
+        catalog.ensure_schema(conn)
 
-        pending: list[tuple[SnapshotRecord, bool]] = []
+        pending: list[_Collected] = []
         try:
             for device in devices:
                 pending.append(self._collect_one(store, inventory, device))
 
-            changed = any(changed for _, changed in pending)
+            changed = any(collected.changed for collected in pending)
             commit = store.commit(self._commit_message(devices)) if changed else store.head()
+            ts = _now_iso()
 
             records: list[SnapshotRecord] = []
-            for record, _changed in pending:
+            for collected in pending:
+                record = collected.record
                 if record.outcome == "ok":
                     record.git_commit = commit
                 records.append(self._persist(conn, record))
+                self._catalog(conn, collected, commit=commit, ts=ts)
             return records
         finally:
             conn.close()
 
+    def _catalog(
+        self, conn: Any, collected: _Collected, *, commit: str | None, ts: str
+    ) -> None:
+        """Populate the SQLite catalog from a collection result."""
+        record = collected.record
+        catalog.record_index(
+            conn,
+            snapshot_id=record.snapshot_id,
+            device=record.device,
+            ts=record.ts,
+            git_commit=record.git_commit,
+            outcome=record.outcome,
+            error=record.error,
+        )
+        if record.outcome != "ok" or collected.state is None:
+            return
+        catalog.upsert_device(
+            conn,
+            collected.device,
+            collected.state.facts,
+            git_commit=commit,
+            ts=ts,
+        )
+        catalog.upsert_vlans(
+            conn,
+            collected.device,
+            collected.state.vlans,
+            git_commit=commit,
+            ts=ts,
+        )
+
     def _collect_one(
         self, store: GitStore, inventory: Inventory, device: Device
-    ) -> tuple[SnapshotRecord, bool]:
+    ) -> _Collected:
+        failed = SnapshotRecord(
+            snapshot_id=uuid.uuid4().hex,
+            ts=_now_iso(),
+            device=device.name,
+            git_commit=None,
+            outcome="failed",
+            error="",
+        )
         try:
-            config = self._collect_sanitized(inventory, device)
+            config, state = self._collect_sanitized(inventory, device)
             if not config.strip():
                 raise SnapshotError("collection returned an empty config")
             changed = store.write(device.name, config)
-        except Exception as exc:
-            return (
-                SnapshotRecord(
-                    snapshot_id=uuid.uuid4().hex,
-                    ts=_now_iso(),
-                    device=device.name,
-                    git_commit=None,
-                    outcome="failed",
-                    error=str(exc),
-                ),
-                False,
-            )
-        return (
-            SnapshotRecord(
+            changed = store.write_facts(
+                device.name, json.dumps(state.to_dict(), indent=2)
+            ) or changed
+            record = SnapshotRecord(
                 snapshot_id=uuid.uuid4().hex,
                 ts=_now_iso(),
                 device=device.name,
                 git_commit=None,
                 outcome="ok",
-            ),
-            changed,
-        )
+            )
+            return _Collected(device=device, record=record, state=state, changed=changed)
+        except Exception as exc:
+            failed.error = str(exc)
+            return _Collected(device=device, record=failed, state=None, changed=False)
 
-    def _collect_sanitized(self, inventory: Inventory, device: Device) -> str:
+    def _collect_sanitized(self, inventory: Inventory, device: Device) -> tuple[str, CollectedState]:
         driver_cls = get_platform(device.platform)
         if driver_cls is None:
             raise SnapshotError(f"unknown platform {device.platform!r}")
@@ -149,7 +197,7 @@ class SnapshotEngine:
             state = driver.collect(conn)
         finally:
             conn.disconnect()
-        return self._sanitizer.scrub(state.config_raw)
+        return self._sanitizer.scrub(state.config_raw), state
 
     def _connect(
         self,

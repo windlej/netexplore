@@ -76,6 +76,66 @@ class GitStore:
         """Return the on-disk path for a device's sanitized config."""
         return self.configs_dir / f"{safe_device_filename(device_name)}.txt"
 
+    def facts_path(self, device_name: str) -> Path:
+        """Return the on-disk path for a device's structured-facts sidecar."""
+        return self.configs_dir / f"{safe_device_filename(device_name)}.facts.json"
+
+    def show(self, device_name: str, rev: str) -> str:
+        """Return a device's config at a git revision, or '' if absent.
+
+        ``rev`` defaults to ``HEAD`` and == 'HEAD~1' answers 'one commit ago'.
+        A missing file, revision, or uninitialized repo yields an empty string.
+        """
+        self.init_if_needed()
+        rel = f"{CONFIGS_DIRNAME}/{safe_device_filename(device_name)}.txt"
+        result = self._git("show", f"{rev}:{rel}", check=False)
+        if result.returncode != 0:
+            return ""
+        return result.stdout
+
+    def log(
+        self,
+        device_name: str | None = None,
+        *,
+        max_count: int = 20,
+    ) -> list[dict[str, str]]:
+        """Return recent commits touching the configs/ dir (or one file).
+
+        Each item maps commit/date/author/message. ``device_name=None`` lists
+        history across the whole ``configs/`` tree.
+        """
+        self.init_if_needed()
+        pathspec = (
+            [CONFIGS_DIRNAME]
+            if device_name is None
+            else [f"{CONFIGS_DIRNAME}/{safe_device_filename(device_name)}.txt"]
+        )
+        fmt = "%H%x09%aI%x09%an%x09%s"
+        cmd = [
+            "log",
+            f"--max-count={max_count}",
+            "--date=iso-strict",
+            f"--pretty=format:{fmt}",
+            "--",
+            *pathspec,
+        ]
+        result = self._git(*cmd, check=False)
+        if result.returncode != 0:
+            return []
+        entries: list[dict[str, str]] = []
+        for line in result.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) == 4:
+                entries.append(
+                    {
+                        "commit": parts[0],
+                        "date": parts[1],
+                        "author": parts[2],
+                        "message": parts[3],
+                    }
+                )
+        return entries
+
     def write(self, device_name: str, sanitized_config: str) -> bool:
         """Store a sanitized config; return True if the file content changed."""
         self.init_if_needed()
@@ -85,6 +145,17 @@ class GitStore:
             return False
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(sanitized_config, encoding="utf-8")
+        return True
+
+    def write_facts(self, device_name: str, facts_json: str) -> bool:
+        """Store a device's structured-facts sidecar; True if content changed."""
+        self.init_if_needed()
+        path = self.facts_path(device_name)
+        current = path.read_text(encoding="utf-8") if path.exists() else None
+        if current == facts_json:
+            return False
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(facts_json, encoding="utf-8")
         return True
 
     def commit(self, message: str) -> str | None:
