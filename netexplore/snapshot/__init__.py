@@ -5,7 +5,7 @@ For each device the engine:
   2. opens a netmiko connection using the platform driver's ``netmiko_types``,
   3. runs :meth:`PlatformDriver.collect` to pull the raw config (and facts,
      vlans, neighbors, interfaces),
-  4. scrubs secrets from the config with the :mod:`sanitizer`,
+  4. scrubs secrets from the config and the facts with the :mod:`sanitizer`,
   5. writes the sanitized config into the git snapshot repo and commits once
      per batch,
   6. appends a :class:`SnapshotRecord` row to the SQLite snapshot index.
@@ -196,7 +196,7 @@ class SnapshotEngine:
                 raise SnapshotError("collection returned an empty config")
             changed = store.write(device.name, config)
             changed = store.write_facts(
-                device.name, json.dumps(state.to_dict(), indent=2)
+                device.name, json.dumps(self._scrub_strings(state.to_dict()), indent=2)
             ) or changed
             record = SnapshotRecord(
                 snapshot_id=uuid.uuid4().hex,
@@ -224,6 +224,16 @@ class SnapshotEngine:
         finally:
             conn.disconnect()
         return self._sanitizer.scrub(state.config_raw), state
+
+    def _scrub_strings(self, value: Any) -> Any:
+        """Scrub every string in JSON-like data: descriptions can hold secrets too."""
+        if isinstance(value, str):
+            return self._sanitizer.scrub(value)
+        if isinstance(value, dict):
+            return {key: self._scrub_strings(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self._scrub_strings(item) for item in value]
+        return value
 
     def _connect(
         self,
