@@ -31,4 +31,16 @@ uv run netexplore snapshot --all
 uv run netexplore tui
 ```
 
+## Development
+
+```bash
+uv sync --locked --extra dev   # adds pytest, ruff and mypy
+uv run pytest
+uv run ruff check .
+uv run mypy netexplore
+```
+
+The tests need no devices, network or credentials. Claude Code cloud sessions install the
+dependencies on their own through `scripts/cloud-setup.sh`. `CLAUDE.md` has the rules for agents.
+
 See `PLAN.md` for the full roadmap and per-phase handoffs.
