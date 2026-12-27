@@ -24,3 +24,9 @@ data/
 *.db-journal
 logs/
 *.log
+
+# Never publish real inventories, secrets or personal Claude settings
+/inventory.yaml
+.env
+.env.*
+.claude/settings.local.json
